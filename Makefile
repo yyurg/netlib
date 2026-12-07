@@ -6,7 +6,7 @@ CXX ?= clang++
 AR ?= ar
 
 MACRO ?= ENABLE_DEBUG_LOG ENABLE_TIMER_BITMAP
-EFLAGS ?= -O0 -march=native -DNDEBUG 
+EFLAGS ?= -O3 -march=native -DNDEBUG 
 
 EXT_INCLUDE_DIRS ?= /usr/local/include
 EXT_LIB_DIRS ?=

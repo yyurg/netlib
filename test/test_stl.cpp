@@ -4130,9 +4130,9 @@ int main()
 
         // [A] 哈希表 —— 档位 1：基本不冲突 (1 Key / Hash)
         SwitchHashCollisionTier(HashCollisionTier::TIER1_LOW, millionDs.randomOrder, MILLION_DATA_SIZE);
+        PrintAssociativeRow(ProfileRobinHoodTable ("RobinHoodTable    [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
         PrintAssociativeRow(ProfileSwissTable     ("SwissTable        [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
         PrintAssociativeRow(ProfileSimdFlatTable  ("SimdFlatTable     [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileRobinHoodTable ("RobinHoodTable    [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
         PrintAssociativeRow(ProfileHlistTable     ("HlistTable        [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
         PrintAssociativeRow(ProfileSlistTable     ("SlistTable        [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
         PrintAssociativeRow(ProfileUlistTable     ("UlistTable        [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
@@ -4140,9 +4140,9 @@ int main()
 
         // [B] 哈希表 —— 档位 2：中等冲突 (~7.5 Keys / Hash)
         SwitchHashCollisionTier(HashCollisionTier::TIER2_NORMAL, millionDs.randomOrder, MILLION_DATA_SIZE);
+        PrintAssociativeRow(ProfileRobinHoodTable ("RobinHoodTable    [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
         PrintAssociativeRow(ProfileSwissTable     ("SwissTable        [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
         PrintAssociativeRow(ProfileSimdFlatTable  ("SimdFlatTable     [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileRobinHoodTable ("RobinHoodTable    [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
         PrintAssociativeRow(ProfileHlistTable     ("HlistTable        [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
         PrintAssociativeRow(ProfileSlistTable     ("SlistTable        [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
         PrintAssociativeRow(ProfileUlistTable     ("UlistTable        [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
@@ -4150,9 +4150,9 @@ int main()
 
         // [C] 哈希表 —— 档位 3：严重冲突 (~30.1 Keys / Hash)
         SwitchHashCollisionTier(HashCollisionTier::TIER3_SEVERE, millionDs.randomOrder, MILLION_DATA_SIZE);
+        PrintAssociativeRow(ProfileRobinHoodTable ("RobinHoodTable    [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
         PrintAssociativeRow(ProfileSwissTable     ("SwissTable        [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
         PrintAssociativeRow(ProfileSimdFlatTable  ("SimdFlatTable     [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileRobinHoodTable ("RobinHoodTable    [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
         PrintAssociativeRow(ProfileHlistTable     ("HlistTable        [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
         PrintAssociativeRow(ProfileSlistTable     ("SlistTable        [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
         PrintAssociativeRow(ProfileUlistTable     ("UlistTable        [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));

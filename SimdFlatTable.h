@@ -48,7 +48,8 @@ class SimdFlatTable
     using hash_code_t = std::decay_t<decltype(N::Hash(std::declval<T const *>()))>;
     using ssize_t = std::make_signed_t<size_t>;
 
-    static constexpr int8_t EMPTY = -128; // 0b10000000 (0x80)
+    static constexpr int8_t EMPTY   = -128; // 0b10000000 (0x80)
+    static constexpr int8_t DELETED = -2;   // 0b11111110 (0xFE), used temporarily during rehashInPlace
 
     static FLAT_ALWAYS_INLINE size_t ctz32(uint32_t m) noexcept
     {
@@ -254,7 +255,7 @@ class SimdFlatTable
     {
 #ifdef FLAT_8BIT_FINGERPRINT
         int8_t const h2 = static_cast<int8_t>(hash);
-        return h2 == EMPTY ? static_cast<int8_t>(0) : h2;
+        return (h2 == EMPTY || h2 == DELETED) ? static_cast<int8_t>(0) : h2;
 #else 
         return static_cast<int8_t>(hash & 0x7F);
 #endif
@@ -726,6 +727,26 @@ private:
         }
     }
 
+    FLAT_ALWAYS_INLINE size_t findEmptyOrDeletedAndMarkOverflow(AlignedProbeSequence & probe, uint8_t ovfBit) noexcept
+    {
+        for (;;)
+        {
+            size_t const g = probe.offset();
+            group_info_t group = group_make(m_ai8Ctrl + g);
+#ifdef FLAT_8BIT_FINGERPRINT
+            group_mask_t match = group_match(group, EMPTY) | group_match(group, DELETED);
+#else
+            group_mask_t match = group_match_empty(group);
+#endif
+            if (match != 0) [[likely]]
+            {
+                return g + mask_get_lsb(match);
+            }
+            m_pOverflow[g >> WIDTH_SHIFT] |= ovfBit;
+            probe.next();
+        }
+    }
+
     FLAT_NOINLINE bool rehashSlow()
     {
         if (m_aSlots == nullptr)
@@ -736,7 +757,8 @@ private:
         size_t const stCapacity = m_stMask + 1;
         if (m_stSize <= stCapacity - (stCapacity >> 2))
         {
-            return rehash(stCapacity);
+            rehashInPlace();
+            return true;
         }
 
         size_t const stNewCapacity = stCapacity << 1;
@@ -744,7 +766,62 @@ private:
         {
             return true;
         }
+
+        if (static_cast<ssize_t>(m_stSize) < CapacityToGrowth(stCapacity) - m_stGrowthLeft)
+        {
+            rehashInPlace();
+            return true;
+        }
         return false;
+    }
+
+    void rehashInPlace() noexcept
+    {
+        size_t const stCapacity = m_stMask + 1;
+        ::memset(m_pOverflow, 0, stCapacity >> WIDTH_SHIFT);
+
+        int8_t * const pCtrl = m_ai8Ctrl;
+        for (size_t i = 0; i < stCapacity; ++i)
+        {
+            pCtrl[i] = (pCtrl[i] != EMPTY) ? DELETED : EMPTY;
+        }
+
+        alignas(T) unsigned char tmpBuf[sizeof(T)];
+        T * const pTmpSlot = reinterpret_cast<T *>(tmpBuf);
+        for (size_t i = 0; i < stCapacity; ++i)
+        {
+            while (pCtrl[i] == DELETED)
+            {
+                T * const pCurNode = m_aSlots + i;
+                hash_code_t const hash = N::Hash(static_cast<T const *>(pCurNode));
+                int8_t const h2 = H2(hash);
+                uint8_t const ovfBit = OverflowMask(hash);
+                AlignedProbeSequence probe(H1(hash), m_stMask);
+                size_t const newIdx = findEmptyOrDeletedAndMarkOverflow(probe, ovfBit);
+
+                if ((newIdx ^ i) < WIDTH)
+                {
+                    setCtrl(i, h2);
+                    break;
+                }
+
+                T * const pTargetNode = m_aSlots + newIdx;
+                if (pCtrl[newIdx] == EMPTY)
+                {
+                    setCtrl(newIdx, h2);
+                    relocate(pTargetNode, pCurNode);
+                    setCtrl(i, EMPTY);
+                    break;
+                }
+
+                setCtrl(newIdx, h2);
+                relocate(pTmpSlot, pTargetNode);
+                relocate(pTargetNode, pCurNode);
+                relocate(pCurNode, pTmpSlot);
+            }
+        }
+
+        m_stGrowthLeft = CapacityToGrowth(stCapacity) - static_cast<ssize_t>(m_stSize);
     }
 
     bool rehash(size_t stNewCapacity)
