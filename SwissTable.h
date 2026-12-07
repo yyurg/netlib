@@ -444,7 +444,6 @@ public:
         size_t const h1 = H1(hash);
         AlignedProbeSequence probe(h1, m_stMask);
         size_t i = size_t(-1);
-
         do
         {
             size_t const g = probe.offset();
@@ -513,7 +512,6 @@ public:
         hash_code_t const hash = N::Hash(args...);
         int8_t const h2 = H2(hash);
         AlignedProbeSequence probe(H1(hash), m_stMask);
-
         do
         {
             size_t const g = probe.offset();
@@ -554,7 +552,6 @@ public:
         hash_code_t const hash = N::Hash(args...);
         int8_t const h2 = H2(hash);
         AlignedProbeSequence probe(H1(hash), m_stMask);
-
         do
         {
             size_t const g = probe.offset();
@@ -562,13 +559,13 @@ public:
             group_mask_t match = group_match(group, h2);
             if (match != 0)
             {
-                T const * const pBase = m_aSlots + g;
+                T * const pBase = m_aSlots + g;
                 do
                 {
-                    T const * const pScan = pBase + mask_get_lsb(match);
+                    T * const pScan = pBase + mask_get_lsb(match);
                     if (N::Match(pScan, args...)) [[likely]]
                     {
-                        return const_cast<T *>(pScan);
+                        return pScan;
                     }
                     match &= match - 1;
                 }

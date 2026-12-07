@@ -621,7 +621,6 @@ public:
         uint8_t const ovfBit = OverflowMeta::Bit(hash);
         size_t const home = AlignedProbeSequence::HomeIndex(hash, m_stMask);
         AlignedProbeSequence probe(home, m_stMask);
-
         do
         {
             size_t const g = probe.offset();
@@ -667,7 +666,6 @@ public:
         int8_t const h2 = H2(hash);
         uint8_t const ovfBit = OverflowMeta::Bit(hash);
         AlignedProbeSequence probe(AlignedProbeSequence::HomeIndex(hash, m_stMask), m_stMask);
-
         do
         {
             size_t const g = probe.offset();
