@@ -68,7 +68,7 @@
 
 // 抗抖动多轮采样次数：取 BENCH_REPEAT_ROUNDS 轮中的最小无干扰耗时（滤除 OS 中断毛刺）
 #ifndef BENCH_REPEAT_ROUNDS
-#define BENCH_REPEAT_ROUNDS 3
+#define BENCH_REPEAT_ROUNDS 1
 #endif
 
 // 哈希冲突三档位定义
@@ -2969,9 +2969,9 @@ void PrintAssociativeHeader(char const * title, int count)
     printf("\n====================================================================================================================\n");
     printf(" %s (N = %d, Best of %d Runs)\n", title, count, BENCH_REPEAT_ROUNDS);
     printf("====================================================================================================================\n");
-    printf(" %-30s | %10s | %10s | %10s | %10s | %10s | %10s | %10s\n",
+    printf(" %-32s | %10s | %10s | %10s | %10s | %10s | %10s | %10s\n",
            "Container [Scenario / Tier]", "assign(ms)", "search(ms)", "geBound(ms)", "forward(ms)", "erase(ms)", "insert(ms)", "remove(ms)");
-    printf("--------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
+    printf("----------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
 }
 
 void PrintAssociativeRow(AssociativeRow const & r)
@@ -2984,7 +2984,7 @@ void PrintAssociativeRow(AssociativeRow const & r)
     if (r.forwardMs < 0.0) snprintf(fwBuf, sizeof(fwBuf), "%10s", "N/A");
     else                   snprintf(fwBuf, sizeof(fwBuf), "%10.2f", r.forwardMs);
 
-    printf(" %-30s | %10.2f | %10.2f | %10s | %10s | %10.2f | %10.2f | %10.2f\n",
+    printf(" %-32s | %10.2f | %10.2f | %10s | %10s | %10.2f | %10.2f | %10.2f\n",
            r.label, r.assignMs, r.searchMs, geBuf, fwBuf, r.eraseKeyMs, r.insertMs, r.removePtrMs);
     fflush(stdout);
 }
@@ -3515,14 +3515,14 @@ void PrintDynamicChurnHeader(int totalCount)
     printf(" TABLE 2B: Steady-State Dynamic Churn & Mixed Hit/Miss Lookup (Steady = %d, Window = %d, Best of %d Runs)\n",
            steadyCount, windowCount, BENCH_REPEAT_ROUNDS);
     printf("====================================================================================================================\n");
-    printf(" %-30s | %12s | %12s | %14s | %14s | %14s\n",
+    printf(" %-32s | %12s | %12s | %14s | %14s | %14s\n",
            "Container [Scenario / Tier]", "hit500K(ms)", "miss500K(ms)", "churn500K(ms)", "postMix500K(ms)", "totalDyn(ms)");
-    printf("--------------------------------+--------------+--------------+----------------+----------------+----------------\n");
+    printf("----------------------------------+--------------+--------------+----------------+----------------+----------------\n");
 }
 
 void PrintDynamicChurnRow(DynamicChurnRow const & r)
 {
-    printf(" %-30s | %12.2f | %12.2f | %14.2f | %14.2f | %14.2f\n",
+    printf(" %-32s | %12.2f | %12.2f | %14.2f | %14.2f | %14.2f\n",
            r.label, r.hitSearchMs, r.missSearchMs, r.churnWindowMs, r.postChurnMixMs, r.totalDynamicMs);
     fflush(stdout);
 }
@@ -3697,7 +3697,7 @@ void RunDynamicChurnSuite(BenchmarkDatasets const & ds)
 
     char label[64];
     auto makeLabel = [&](char const * name, char const * tag) -> char const * {
-        snprintf(label, sizeof(label), "%-18s [%s]", name, tag);
+        snprintf(label, sizeof(label), "%-19s [%s]", name, tag);
         return label;
     };
 
@@ -3710,7 +3710,7 @@ void RunDynamicChurnSuite(BenchmarkDatasets const & ds)
         PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<HlistTable<Data>, true>        (makeLabel("HlistTable",     tierTags[t]), ds.randomOrder, ds.randomOrder, n));
         PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<SlistTable<Data>, true>        (makeLabel("SlistTable",     tierTags[t]), ds.randomOrder, ds.randomOrder, n));
         PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<UlistTable<Data>, true>        (makeLabel("UlistTable",     tierTags[t]), ds.randomOrder, ds.randomOrder, n));
-        printf("--------------------------------+--------------+--------------+----------------+----------------+----------------\n");
+        printf("----------------------------------+--------------+--------------+----------------+----------------+----------------\n");
     }
 
     SwitchHashCollisionTier(HashCollisionTier::TIER1_LOW, ds.randomOrder, n);
@@ -4568,49 +4568,49 @@ int main()
 
         // [A] 哈希表 —— 档位 1：基本不冲突 (1 Key / Hash)
         SwitchHashCollisionTier(HashCollisionTier::TIER1_LOW, millionDs.randomOrder, MILLION_DATA_SIZE);
-        PrintAssociativeRow(ProfileRobinHoodTable ("RobinHoodTable    [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileSwissTable     ("SwissTable        [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileSimdFlatTable  ("SimdFlatTable     [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileHlistTable     ("HlistTable        [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileSlistTable     ("SlistTable        [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileUlistTable     ("UlistTable        [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
-        printf("--------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
+        PrintAssociativeRow(ProfileRobinHoodTable ("RobinHoodTable      [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
+        PrintAssociativeRow(ProfileSwissTable     ("SwissTable          [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
+        PrintAssociativeRow(ProfileSimdFlatTable  ("SimdFlatTable       [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
+        PrintAssociativeRow(ProfileHlistTable     ("HlistTable          [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
+        PrintAssociativeRow(ProfileSlistTable     ("SlistTable          [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
+        PrintAssociativeRow(ProfileUlistTable     ("UlistTable          [Tier1:Low]",  millionDs.randomOrder, MILLION_DATA_SIZE));
+        printf("----------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
 
         // [B] 哈希表 —— 档位 2：中等冲突 (~7.5 Keys / Hash)
         SwitchHashCollisionTier(HashCollisionTier::TIER2_NORMAL, millionDs.randomOrder, MILLION_DATA_SIZE);
-        PrintAssociativeRow(ProfileRobinHoodTable ("RobinHoodTable    [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileSwissTable     ("SwissTable        [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileSimdFlatTable  ("SimdFlatTable     [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileHlistTable     ("HlistTable        [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileSlistTable     ("SlistTable        [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileUlistTable     ("UlistTable        [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
-        printf("--------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
+        PrintAssociativeRow(ProfileRobinHoodTable ("RobinHoodTable      [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
+        PrintAssociativeRow(ProfileSwissTable     ("SwissTable          [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
+        PrintAssociativeRow(ProfileSimdFlatTable  ("SimdFlatTable       [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
+        PrintAssociativeRow(ProfileHlistTable     ("HlistTable          [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
+        PrintAssociativeRow(ProfileSlistTable     ("SlistTable          [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
+        PrintAssociativeRow(ProfileUlistTable     ("UlistTable          [Tier2:Norm]", millionDs.randomOrder, MILLION_DATA_SIZE));
+        printf("----------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
 
         // [C] 哈希表 —— 档位 3：严重冲突 (~30.1 Keys / Hash)
         SwitchHashCollisionTier(HashCollisionTier::TIER3_SEVERE, millionDs.randomOrder, MILLION_DATA_SIZE);
-        PrintAssociativeRow(ProfileRobinHoodTable ("RobinHoodTable    [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileSwissTable     ("SwissTable        [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileSimdFlatTable  ("SimdFlatTable     [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileHlistTable     ("HlistTable        [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileSlistTable     ("SlistTable        [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
-        PrintAssociativeRow(ProfileUlistTable     ("UlistTable        [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
-        printf("--------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
+        PrintAssociativeRow(ProfileRobinHoodTable ("RobinHoodTable      [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
+        PrintAssociativeRow(ProfileSwissTable     ("SwissTable          [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
+        PrintAssociativeRow(ProfileSimdFlatTable  ("SimdFlatTable       [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
+        PrintAssociativeRow(ProfileHlistTable     ("HlistTable          [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
+        PrintAssociativeRow(ProfileSlistTable     ("SlistTable          [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
+        PrintAssociativeRow(ProfileUlistTable     ("UlistTable          [Tier3:High]", millionDs.randomOrder, MILLION_DATA_SIZE));
+        printf("----------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
 
         // [D] 树与跳表场景 1：均匀随机序列 [Rand]
         RunOrderedScenarioSuite("Rand",    millionDs.randomOrder,  millionDs.randomOrder,    millionDs.randomOrder, MILLION_DATA_SIZE);
-        printf("--------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
+        printf("----------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
 
         // [E] 树与跳表场景 2：严格单调递增序列 [Seq]
         RunOrderedScenarioSuite("Seq",     millionDs.sortedOrder,  millionDs.sortedOrder,    millionDs.randomOrder, MILLION_DATA_SIZE);
-        printf("--------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
+        printf("----------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
 
         // [F] 树与跳表场景 3：首尾交替拉链序列 [ZigZag] (高频内侧双旋对抗)
         RunOrderedScenarioSuite("ZigZag",  millionDs.zigzagOrder,  millionDs.zigzagOrder,    millionDs.randomOrder, MILLION_DATA_SIZE);
-        printf("--------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
+        printf("----------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
 
         // [G] 树与跳表场景 4：位逆序范德科皮特序列 [BitRev] (跨层最大距离均匀比例打击)
         RunOrderedScenarioSuite("BitRev",  millionDs.bitRevOrder,  millionDs.bitRevOrder,    millionDs.randomOrder, MILLION_DATA_SIZE);
-        printf("--------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
+        printf("----------------------------------+------------+------------+------------+------------+------------+------------+------------\n");
 
         // [H] 树与跳表场景 5：局部微乱序分块 + 90/10 帕累托热区工作集查询 [ZipfHot]
         RunOrderedScenarioSuite("ZipfHot", millionDs.chunkedOrder, millionDs.zipfQueryOrder, millionDs.randomOrder, MILLION_DATA_SIZE);

@@ -528,10 +528,9 @@ public:
         size_t const home = AlignedProbeSequence::HomeIndex(hash, m_stMask);
         AlignedProbeSequence probe(home, m_stMask);
         size_t i = size_t(-1);
-        size_t g;
         do
         {
-            g = probe.offset();
+            size_t const g = probe.offset();
             group_info_t group = group_make(m_ai8Ctrl + g);
             group_mask_t match = group_match(group, h2);
             if (match != 0)
@@ -585,12 +584,8 @@ public:
 
         if (i == size_t(-1)) [[unlikely]]
         {
-            if (probe.step() != 0) [[unlikely]]
-            {
-                incOverflowAlongPath(home, g, ovfBit);
-            }
-            m_pOverflow[g >> WIDTH_SHIFT].incOverflowBit(ovfBit);
             probe.next();
+            incOverflowAlongPath(home, probe.offset(), ovfBit);
             i = findEmptyAndIncOverflow(probe, ovfBit);
         }
         else
