@@ -441,7 +441,8 @@ public:
     {
         hash_code_t const hash = N::Hash(static_cast<typename std::remove_reference<Args>::type const &>(args)...);
         int8_t const h2 = H2(hash);
-        AlignedProbeSequence probe(H1(hash), m_stMask);
+        size_t const h1 = H1(hash);
+        AlignedProbeSequence probe(h1, m_stMask);
         size_t i = size_t(-1);
 
         do
@@ -487,7 +488,7 @@ public:
         {
             if (rehashSlow()) [[likely]]
             {
-                AlignedProbeSequence newProbe(H1(hash), m_stMask);
+                AlignedProbeSequence newProbe(h1, m_stMask);
                 i = findEmptyOrDeleted(newProbe);
             }
             else if (m_aSlots == nullptr || m_stSize > m_stMask) [[unlikely]]

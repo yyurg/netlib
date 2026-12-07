@@ -338,9 +338,9 @@ class SimdFlatTable
     class AlignedProbeSequence
     {
     public:
-        FLAT_ALWAYS_INLINE AlignedProbeSequence(size_t h1, size_t mask) noexcept
+        FLAT_ALWAYS_INLINE AlignedProbeSequence(size_t g, size_t mask) noexcept
             : m_stMask(mask)
-            , m_stOffset(h1 & mask & ~(WIDTH - 1))
+            , m_stOffset(g)
             , m_stStep(0)
         {
         }
@@ -352,6 +352,11 @@ class SimdFlatTable
         {
             m_stStep += WIDTH;
             m_stOffset = (m_stOffset + m_stStep) & m_stMask;
+        }
+
+        FLAT_ALWAYS_INLINE static size_t HomeIndex(hash_code_t hash, size_t mask) noexcept
+        {
+            return H1(hash) & mask & ~(WIDTH - 1);
         }
 
     private:
@@ -521,7 +526,7 @@ public:
 
         hash_code_t const hash = N::Hash(static_cast<typename std::remove_reference<Args>::type const &>(args)...);
         int8_t const h2 = H2(hash);
-        AlignedProbeSequence probe(H1(hash), m_stMask);
+        AlignedProbeSequence probe(AlignedProbeSequence::HomeIndex(hash, m_stMask), m_stMask);
         size_t const i = findEmptyAndIncOverflow(probe, OverflowMeta::Bit(hash));
         return insertInternal(i, h2, std::forward<Args>(args)...);
     }
@@ -531,9 +536,8 @@ public:
     {
         hash_code_t const hash = N::Hash(static_cast<typename std::remove_reference<Args>::type const &>(args)...);
         int8_t const h2 = H2(hash);
-        size_t const h1 = H1(hash);
-        AlignedProbeSequence probe(h1, m_stMask);
-        size_t const homeG = probe.offset();
+        size_t const home = AlignedProbeSequence::HomeIndex(hash, m_stMask);
+        AlignedProbeSequence probe(home, m_stMask);
         size_t i = size_t(-1);
         size_t g;
         do
@@ -580,7 +584,7 @@ public:
         {
             if (rehashSlow()) [[likely]]
             {
-                AlignedProbeSequence newProbe(h1, m_stMask);
+                AlignedProbeSequence newProbe(AlignedProbeSequence::HomeIndex(hash, m_stMask), m_stMask);
                 i = findEmptyAndIncOverflow(newProbe, ovfBit);
                 return insertInternal(i, h2, std::forward<Args>(args)...);
             }
@@ -595,7 +599,7 @@ public:
         {
             if (probe.step() != 0) [[unlikely]]
             {
-                incOverflowAlongPath(h1, homeG, g, ovfBit);
+                incOverflowAlongPath(home, g, ovfBit);
             }
             m_pOverflow[g >> WIDTH_SHIFT].incOverflowBit(ovfBit);
             probe.next();
@@ -604,9 +608,9 @@ public:
         else
         {
             size_t const targetG = i & ~(WIDTH - 1);
-            if (homeG != targetG) [[unlikely]]
+            if (home != targetG) [[unlikely]]
             {
-                incOverflowAlongPath(h1, homeG, targetG, ovfBit);
+                incOverflowAlongPath(home, targetG, ovfBit);
             }
         }
 
@@ -617,12 +621,11 @@ public:
     {
         size_t const idx = static_cast<size_t>(pNode - m_aSlots);
         hash_code_t const hash = N::Hash(static_cast<T const *>(pNode));
-        size_t const h1 = H1(hash);
-        size_t const homeG = h1 & m_stMask & ~(WIDTH - 1);
+        size_t const home = AlignedProbeSequence::HomeIndex(hash, m_stMask);
         size_t const targetG = idx & ~(WIDTH - 1);
-        if (homeG != targetG) [[unlikely]]
+        if (home != targetG) [[unlikely]]
         {
-            decOverflowAlongPath(h1, homeG, targetG);
+            decOverflowAlongPath(home, targetG);
         }
         removeInternal(idx, pNode);
     }
@@ -632,9 +635,8 @@ public:
     {
         hash_code_t const hash = N::Hash(args...);
         int8_t const h2 = H2(hash);
-        size_t const h1 = H1(hash);
-        AlignedProbeSequence probe(h1, m_stMask);
-        size_t const homeG = probe.offset();
+        size_t const home = AlignedProbeSequence::HomeIndex(hash, m_stMask);
+        AlignedProbeSequence probe(home, m_stMask);
 
         do
         {
@@ -652,7 +654,7 @@ public:
                     {
                         if (probe.step() != 0) [[unlikely]]
                         {
-                            decOverflowAlongPath(h1, homeG, g);
+                            decOverflowAlongPath(home, g);
                         }
                         removeInternal(g + s, pScan);
                         return true;
@@ -679,7 +681,7 @@ public:
     {
         hash_code_t const hash = N::Hash(args...);
         int8_t const h2 = H2(hash);
-        AlignedProbeSequence probe(H1(hash), m_stMask);
+        AlignedProbeSequence probe(AlignedProbeSequence::HomeIndex(hash, m_stMask), m_stMask);
 
         do
         {
@@ -794,15 +796,15 @@ private:
         m_ai8Ctrl[i] = h;
     }
 
-    FLAT_ALWAYS_INLINE void incOverflowAlongPath(size_t h1, size_t homeG, size_t targetG, uint8_t ovfBit) noexcept
+    FLAT_ALWAYS_INLINE void incOverflowAlongPath(size_t home, size_t targetG, uint8_t ovfBit) noexcept
     {
-        if (((homeG + WIDTH) & m_stMask) == targetG) [[likely]]
+        if (((home + WIDTH) & m_stMask) == targetG) [[likely]]
         {
-            m_pOverflow[homeG >> WIDTH_SHIFT].incOverflowBit(ovfBit);
+            m_pOverflow[home >> WIDTH_SHIFT].incOverflowBit(ovfBit);
             return;
         }
 
-        AlignedProbeSequence probe(h1, m_stMask);
+        AlignedProbeSequence probe(home, m_stMask);
         do
         {
             size_t const g = probe.offset();
@@ -816,15 +818,15 @@ private:
         while (probe.step() <= m_stMask);
     }
 
-    FLAT_ALWAYS_INLINE void decOverflowAlongPath(size_t h1, size_t homeG, size_t targetG) noexcept
+    FLAT_ALWAYS_INLINE void decOverflowAlongPath(size_t home, size_t targetG) noexcept
     {
-        if (((homeG + WIDTH) & m_stMask) == targetG) [[likely]]
+        if (((home + WIDTH) & m_stMask) == targetG) [[likely]]
         {
-            m_pOverflow[homeG >> WIDTH_SHIFT].decOverflow();
+            m_pOverflow[home >> WIDTH_SHIFT].decOverflow();
             return;
         }
 
-        AlignedProbeSequence probe(h1, m_stMask);
+        AlignedProbeSequence probe(home, m_stMask);
         do
         {
             size_t const g = probe.offset();
@@ -892,7 +894,7 @@ private:
 
                     hash_code_t const hash = N::Hash(static_cast<T const *>(pSrc));
                     int8_t const h2 = H2(hash);
-                    AlignedProbeSequence probe(H1(hash), m_stMask);
+                    AlignedProbeSequence probe(AlignedProbeSequence::HomeIndex(hash, m_stMask), m_stMask);
                     size_t const newIdx = findEmptyAndIncOverflow(probe, OverflowMeta::Bit(hash));
 
                     relocate(m_aSlots + newIdx, pSrc);
