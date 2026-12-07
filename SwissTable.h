@@ -14,7 +14,7 @@
 #if defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || _M_IX86_FP >= 2))
 #define SWISS_USE_SSE
 #include <emmintrin.h>
-#if defined(__SSSE3__) || defined(__AVX2__)
+#if defined(__SSSE3__) || defined(__AVX__) || defined(__AVX2__)
 #include <tmmintrin.h>
 #endif
 #elif defined(__ARM_NEON) && !defined(__CUDA_ARCH__) && defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -48,7 +48,7 @@ class SwissTable
     using hash_code_t = std::decay_t<decltype(N::Hash(std::declval<T const *>()))>;
     using ssize_t = std::make_signed_t<size_t>;
 
-    static constexpr int8_t EMPTY = -128; // 0b10000000 (0x80)
+    static constexpr int8_t EMPTY   = -128; // 0b10000000 (0x80)
     static constexpr int8_t DELETED = -2;   // 0b11111110 (0xFE)
 
     static SWISS_ALWAYS_INLINE size_t ctz32(uint32_t m) noexcept
@@ -112,7 +112,7 @@ class SwissTable
 
     static SWISS_ALWAYS_INLINE group_mask_t group_match_empty(group_info_t ctrl) noexcept
     {
-#if defined(__SSSE3__) || defined(__AVX2__)
+#if defined(__SSSE3__) || defined(__AVX__) || defined(__AVX2__)
         return static_cast<group_mask_t>(_mm_movemask_epi8(_mm_sign_epi8(ctrl, ctrl)));
 #else
         return group_match(ctrl, EMPTY);
@@ -455,19 +455,21 @@ public:
         {
             size_t const g = probe.offset();
             group_info_t group = group_make(m_ai8Ctrl + g);
-            T * const pBase = m_aSlots + g;
-            SWISS_PREFETCH(pBase);
-
             group_mask_t match = group_match(group, h2);
-            while (match != 0)
+            if (match != 0)
             {
-                T * const pScan = pBase + mask_get_lsb(match);
-                if (N::Match(pScan, static_cast<typename std::remove_reference<Args>::type const &>(args)...)) [[likely]]
+                T * const pBase = m_aSlots + g;
+                do
                 {
-                    N::OnConflict(pvCtx, pScan, std::forward<Args>(args)...);
-                    return pScan;
+                    T * const pScan = pBase + mask_get_lsb(match);
+                    if (N::Match(pScan, static_cast<typename std::remove_reference<Args>::type const &>(args)...)) [[likely]]
+                    {
+                        N::OnConflict(pvCtx, pScan, std::forward<Args>(args)...);
+                        return pScan;
+                    }
+                    match &= match - 1;
                 }
-                match &= match - 1;
+                while (match != 0);
             }
 
             if (i == size_t(-1))
@@ -563,18 +565,20 @@ public:
         {
             size_t const g = probe.offset();
             group_info_t group = group_make(m_ai8Ctrl + g);
-            T const * const pBase = m_aSlots + g;
-            SWISS_PREFETCH(pBase);
-
             group_mask_t match = group_match(group, h2);
-            while (match != 0)
+            if (match != 0)
             {
-                T const * const pScan = pBase + mask_get_lsb(match);
-                if (N::Match(pScan, args...)) [[likely]]
+                T const * const pBase = m_aSlots + g;
+                do
                 {
-                    return const_cast<T *>(pScan);
+                    T const * const pScan = pBase + mask_get_lsb(match);
+                    if (N::Match(pScan, args...)) [[likely]]
+                    {
+                        return const_cast<T *>(pScan);
+                    }
+                    match &= match - 1;
                 }
-                match &= match - 1;
+                while (match != 0);
             }
 
             if (group_match_empty(group) != 0) [[likely]]
@@ -647,10 +651,7 @@ private:
         T * const pNode = m_aSlots + i;
         construct<T>(pNode, std::forward<Args>(args)...);
         ++m_stSize;
-        if (m_ai8Ctrl[i] == EMPTY) [[likely]]
-        {
-            --m_stGrowthLeft;
-        }
+        m_stGrowthLeft -= static_cast<ssize_t>(m_ai8Ctrl[i] == EMPTY);
         setCtrl(i, h2);
         return pNode;
     }
@@ -659,7 +660,7 @@ private:
     {
         destroy(pNode);
         --m_stSize;
-        if (group_match_empty(group) != 0) [[likely]]
+        if (group_match_empty(group) != 0)
         {
             ++m_stGrowthLeft;
             setCtrl(i, EMPTY);
@@ -737,10 +738,23 @@ private:
     {
         size_t const stCapacity = m_stMask + 1;
         int8_t * const pCtrl = m_ai8Ctrl;
+#if defined(SWISS_USE_SSE)
+        __m128i const vZero   = _mm_setzero_si128();
+        __m128i const vMask7E = _mm_set1_epi8(0x7E);
+        __m128i const vEmpty  = _mm_set1_epi8(EMPTY);
+        for (size_t g = 0; g < stCapacity; g += WIDTH)
+        {
+            __m128i ctrl  = _mm_load_si128(reinterpret_cast<__m128i const *>(pCtrl + g));
+            __m128i isNeg = _mm_cmpgt_epi8(vZero, ctrl);
+            __m128i res   = _mm_or_si128(_mm_andnot_si128(isNeg, vMask7E), vEmpty);
+            _mm_store_si128(reinterpret_cast<__m128i *>(pCtrl + g), res);
+        }
+#else
         for (size_t i = 0; i < stCapacity; ++i)
         {
             pCtrl[i] = (pCtrl[i] >= 0) ? DELETED : EMPTY;
         }
+#endif
 
         alignas(T) unsigned char tmpBuf[sizeof(T)];
         T * const pTmpSlot = reinterpret_cast<T *>(tmpBuf);
