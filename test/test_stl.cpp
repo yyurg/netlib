@@ -3480,6 +3480,260 @@ void RunOrderedScenarioSuite(char const * tag, Data * buildArr[], Data * queryAr
 }
 
 // ============================================================================
+// TABLE 2B: 真实生产级动态负载压测 (Steady-State Dynamic Churn & Mixed Hit/Miss Lookup)
+// 1. 初始稳态工作集: 750,000 活跃元素 (哈希表处于 71.5% 高负载满组临界区)
+// 2. hitSearch     : 500,000 次命中查询 (Positive Lookup)
+// 3. missSearch    : 500,000 次未命中查询 (Negative Lookup: 250K 池外新 Key + 250K 邻近间隙 Key)
+// 4. churnWindow   : 250,000 轮滑动窗口淘汰与新增 (250K erase 旧节点 + 250K assign 查重插入新节点)
+// 5. postChurnMix  : 500,000 次抖动后混合查询 (250K 刚被淘汰的旧 Key 未命中查询 + 250K 刚插入的新 Key 命中查询)
+// ============================================================================
+
+struct DynamicChurnRow
+{
+    char const * label;
+    double hitSearchMs;     // 500,000 次命中查询
+    double missSearchMs;    // 500,000 次未命中查询 (抖动前)
+    double churnWindowMs;   // 500,000 次高频交替 erase + assign (滑动窗口)
+    double postChurnMixMs;  // 500,000 次抖动后交替查 (刚被删旧Key未命中 + 刚插入新Key命中)
+    double totalDynamicMs;  // 4 项动态指标总耗时
+
+    void mergeMin(DynamicChurnRow const & sample) noexcept
+    {
+        KeepMinSample(hitSearchMs,    sample.hitSearchMs);
+        KeepMinSample(missSearchMs,   sample.missSearchMs);
+        KeepMinSample(churnWindowMs,  sample.churnWindowMs);
+        KeepMinSample(postChurnMixMs, sample.postChurnMixMs);
+        KeepMinSample(totalDynamicMs, sample.totalDynamicMs);
+    }
+};
+
+void PrintDynamicChurnHeader(int totalCount)
+{
+    int const steadyCount = (totalCount * 3) / 4;
+    int const windowCount = totalCount - steadyCount;
+    printf("\n====================================================================================================================\n");
+    printf(" TABLE 2B: Steady-State Dynamic Churn & Mixed Hit/Miss Lookup (Steady = %d, Window = %d, Best of %d Runs)\n",
+           steadyCount, windowCount, BENCH_REPEAT_ROUNDS);
+    printf("====================================================================================================================\n");
+    printf(" %-30s | %12s | %12s | %14s | %14s | %14s\n",
+           "Container [Scenario / Tier]", "hit500K(ms)", "miss500K(ms)", "churn500K(ms)", "postMix500K(ms)", "totalDyn(ms)");
+    printf("--------------------------------+--------------+--------------+----------------+----------------+----------------\n");
+}
+
+void PrintDynamicChurnRow(DynamicChurnRow const & r)
+{
+    printf(" %-30s | %12.2f | %12.2f | %14.2f | %14.2f | %14.2f\n",
+           r.label, r.hitSearchMs, r.missSearchMs, r.churnWindowMs, r.postChurnMixMs, r.totalDynamicMs);
+    fflush(stdout);
+}
+
+template <typename ProxyContainer, bool HasCapacityCtor = true>
+__attribute__((noinline)) DynamicChurnRow ProfileProxyDynamicChurn(char const * label, Data * arr[], int totalLength)
+{
+    int const steadyCount = (totalLength * 3) / 4;      // 750,000 稳态活跃集
+    int const windowCount = totalLength - steadyCount;  // 250,000 滑动窗口与未命中池
+
+    AntiJitterEnvironment::WarmInputNodes(arr, totalLength);
+    DynamicChurnRow best{label, 0, 0, 0, 0, 0};
+
+    for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
+    {
+        auto createMap = [&]() {
+            if constexpr (HasCapacityCtor) return ProxyContainer(1048576);
+            else                           return ProxyContainer();
+        };
+        ProxyContainer map = createMap();
+
+        // 构建 750,000 稳态工作集
+        for (int i = 0; i < steadyCount; ++i)
+        {
+            map.insert(arr[i]);
+        }
+
+        DynamicChurnRow r{label, 0, 0, 0, 0, 0};
+
+        // 1. 500,000 次命中查询 (Positive Lookup)
+        r.hitSearchMs = MeasureMs([&]() {
+            for (int i = 0; i < windowCount; ++i)
+            {
+                DataProxy * p1 = map.search(arr[i]->key);
+                DataProxy * p2 = map.search(arr[windowCount + i]->key);
+                VERIFY(p1 != nullptr && p1->m_pData == arr[i]);
+                VERIFY(p2 != nullptr && p2->m_pData == arr[windowCount + i]);
+            }
+        });
+
+        // 2. 500,000 次未命中查询 (Negative Lookup: 250K 池外 Key + 250K 负数偏移未命中 Key)
+        r.missSearchMs = MeasureMs([&]() {
+            for (int i = 0; i < windowCount; ++i)
+            {
+                DataProxy * pMiss1 = map.search(arr[steadyCount + i]->key);
+                DataProxy * pMiss2 = map.search(-arr[i]->key - 1);
+                VERIFY(pMiss1 == map.dirty());
+                VERIFY(pMiss2 == map.dirty());
+            }
+        });
+
+        // 3. 500,000 次滑动窗口删旧插新 (250K erase 旧元素 + 250K assign 查重插入新元素)
+        r.churnWindowMs = MeasureMs([&]() {
+            for (int i = 0; i < windowCount; ++i)
+            {
+                bool ok = map.erase(arr[i]->key);
+                VERIFY(ok);
+                DataProxy * pNew = map.assign(nullptr, arr[steadyCount + i]);
+                VERIFY(pNew != nullptr && pNew->m_pData == arr[steadyCount + i]);
+            }
+        });
+
+        // 4. 500,000 次抖动后混合查询 (250K 查刚刚被删掉的旧 Key 未命中 + 250K 查刚刚插入的新 Key 命中)
+        r.postChurnMixMs = MeasureMs([&]() {
+            for (int i = 0; i < windowCount; ++i)
+            {
+                DataProxy * pEvictedMiss = map.search(arr[i]->key);
+                DataProxy * pInsertedHit = map.search(arr[steadyCount + i]->key);
+                VERIFY(pEvictedMiss == map.dirty());
+                VERIFY(pInsertedHit != nullptr && pInsertedHit->m_pData == arr[steadyCount + i]);
+            }
+        });
+
+        r.totalDynamicMs = r.hitSearchMs + r.missSearchMs + r.churnWindowMs + r.postChurnMixMs;
+        best.mergeMin(r);
+    }
+    return best;
+}
+
+template <typename IntrusiveContainer, bool HasCapacityCtor = false, bool IsSkipList = false>
+__attribute__((noinline)) DynamicChurnRow ProfileIntrusiveDynamicChurn(char const * label, Data * arr[], Data * allNodes[], int totalLength)
+{
+    int const steadyCount = (totalLength * 3) / 4;      // 750,000 稳态活跃集
+    int const windowCount = totalLength - steadyCount;  // 250,000 滑动窗口与未命中池
+
+    AntiJitterEnvironment::WarmInputNodes(arr, totalLength);
+    DynamicChurnRow best{label, 0, 0, 0, 0, 0};
+
+    for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
+    {
+        if constexpr (IsSkipList)
+        {
+            RestoreSkipListLevels(allNodes, totalLength);
+        }
+
+        auto createMap = [&]() {
+            if constexpr (HasCapacityCtor) return IntrusiveContainer(1048576);
+            else                           return IntrusiveContainer();
+        };
+        IntrusiveContainer map = createMap();
+
+        // 构建 750,000 稳态工作集
+        for (int i = 0; i < steadyCount; ++i)
+        {
+            map.insert(arr[i]);
+        }
+
+        DynamicChurnRow r{label, 0, 0, 0, 0, 0};
+
+        // 1. 500,000 次命中查询
+        r.hitSearchMs = MeasureMs([&]() {
+            for (int i = 0; i < windowCount; ++i)
+            {
+                Data * p1 = map.search(arr[i]->key);
+                Data * p2 = map.search(arr[windowCount + i]->key);
+                VERIFY(p1 == arr[i]);
+                VERIFY(p2 == arr[windowCount + i]);
+            }
+        });
+
+        // 2. 500,000 次未命中查询
+        r.missSearchMs = MeasureMs([&]() {
+            for (int i = 0; i < windowCount; ++i)
+            {
+                Data * pMiss1 = map.search(arr[steadyCount + i]->key);
+                Data * pMiss2 = map.search(-arr[i]->key - 1);
+                VERIFY(pMiss1 == map.dirty());
+                VERIFY(pMiss2 == map.dirty());
+            }
+        });
+
+        // 3. 500,000 次滑动窗口删旧插新 (250K erase + 250K assign)
+        r.churnWindowMs = MeasureMs([&]() {
+            for (int i = 0; i < windowCount; ++i)
+            {
+                Data * pErased = map.erase(arr[i]->key);
+                VERIFY(pErased == arr[i]);
+                Data * pNew = map.assign(nullptr, arr[steadyCount + i]);
+                VERIFY(pNew == arr[steadyCount + i]);
+            }
+        });
+
+        // 4. 500,000 次抖动后混合查询 (250K 查刚被删旧 Key 未命中 + 250K 查刚插入新 Key 命中)
+        r.postChurnMixMs = MeasureMs([&]() {
+            for (int i = 0; i < windowCount; ++i)
+            {
+                Data * pEvictedMiss = map.search(arr[i]->key);
+                Data * pInsertedHit = map.search(arr[steadyCount + i]->key);
+                VERIFY(pEvictedMiss == map.dirty());
+                VERIFY(pInsertedHit == arr[steadyCount + i]);
+            }
+        });
+
+        r.totalDynamicMs = r.hitSearchMs + r.missSearchMs + r.churnWindowMs + r.postChurnMixMs;
+        best.mergeMin(r);
+    }
+    return best;
+}
+
+void RunDynamicChurnSuite(BenchmarkDatasets const & ds)
+{
+    int const n = ds.length;
+    PrintDynamicChurnHeader(n);
+
+    // 1. 哈希表三档冲突下的稳态高频删插交替 + 命中/未命中查询对比
+    HashCollisionTier const tiers[3] = {
+        HashCollisionTier::TIER1_LOW,
+        HashCollisionTier::TIER2_NORMAL,
+        HashCollisionTier::TIER3_SEVERE
+    };
+    char const * const tierTags[3] = { "Tier1:Low", "Tier2:Norm", "Tier3:High" };
+
+    char label[64];
+    auto makeLabel = [&](char const * name, char const * tag) -> char const * {
+        snprintf(label, sizeof(label), "%-18s [%s]", name, tag);
+        return label;
+    };
+
+    for (int t = 0; t < 3; ++t)
+    {
+        SwitchHashCollisionTier(tiers[t], ds.randomOrder, n);
+        PrintDynamicChurnRow(ProfileProxyDynamicChurn<RobinHoodTable<DataProxy>, true>   (makeLabel("RobinHoodTable", tierTags[t]), ds.randomOrder, n));
+        PrintDynamicChurnRow(ProfileProxyDynamicChurn<SwissTable<DataProxy>, true>       (makeLabel("SwissTable",     tierTags[t]), ds.randomOrder, n));
+        PrintDynamicChurnRow(ProfileProxyDynamicChurn<SimdFlatTable<DataProxy>, true>    (makeLabel("SimdFlatTable",  tierTags[t]), ds.randomOrder, n));
+        PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<HlistTable<Data>, true>        (makeLabel("HlistTable",     tierTags[t]), ds.randomOrder, ds.randomOrder, n));
+        PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<SlistTable<Data>, true>        (makeLabel("SlistTable",     tierTags[t]), ds.randomOrder, ds.randomOrder, n));
+        PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<UlistTable<Data>, true>        (makeLabel("UlistTable",     tierTags[t]), ds.randomOrder, ds.randomOrder, n));
+        printf("--------------------------------+--------------+--------------+----------------+----------------+----------------\n");
+    }
+
+    SwitchHashCollisionTier(HashCollisionTier::TIER1_LOW, ds.randomOrder, n);
+
+    // 2. 有序树与跳表在均匀随机动态流 [Rand] 下的稳态高频删插交替 + 命中/未命中查询对比
+    PrintDynamicChurnRow(ProfileProxyDynamicChurn<BPlusTree<DataProxy>, false>                  (makeLabel("BPlusTree",           "Rand"), ds.randomOrder, n));
+    PrintDynamicChurnRow(ProfileProxyDynamicChurn<RadixTree<DataProxy>, false>                  (makeLabel("RadixTree",           "Rand"), ds.randomOrder, n));
+    PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<RedBlackTree<Data>>                       (makeLabel("RedBlackTree",        "Rand"), ds.randomOrder, ds.randomOrder, n));
+    PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<RedBlackTree1<Data>>                      (makeLabel("RedBlackTree1",       "Rand"), ds.randomOrder, ds.randomOrder, n));
+    PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<AVLTree<Data>>                            (makeLabel("AVLTree",             "Rand"), ds.randomOrder, ds.randomOrder, n));
+    PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<AVLTree1<Data>>                           (makeLabel("AVLTree1",            "Rand"), ds.randomOrder, ds.randomOrder, n));
+    PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<SizeBalancedTree<Data>>                   (makeLabel("SizeBalancedTree",    "Rand"), ds.randomOrder, ds.randomOrder, n));
+    PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<SizeBalancedTree1<Data>>                  (makeLabel("SizeBalancedTree1",   "Rand"), ds.randomOrder, ds.randomOrder, n));
+    PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<WeightBalancedTree<Data>>                 (makeLabel("WeightBalancedTree",  "Rand"), ds.randomOrder, ds.randomOrder, n));
+    PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<WeightBalancedTree1<Data>>                (makeLabel("WeightBalancedTree1", "Rand"), ds.randomOrder, ds.randomOrder, n));
+    PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<ScapeGoatTree<Data>>                      (makeLabel("ScapeGoatTree",       "Rand"), ds.randomOrder, ds.randomOrder, n));
+    PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<SplayTree<Data>>                          (makeLabel("SplayTree",           "Rand"), ds.randomOrder, ds.randomOrder, n));
+    PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<SpanSkipList<Data>, false, true>          (makeLabel("SpanSkipList",        "Rand"), ds.randomOrder, ds.randomOrder, n));
+    PrintDynamicChurnRow(ProfileIntrusiveDynamicChurn<SingleSkipList<Data>, false, true>        (makeLabel("SingleSkipList",      "Rand"), ds.randomOrder, ds.randomOrder, n));
+    printf("====================================================================================================================\n");
+}
+
+// ============================================================================
 // TABLE 3: SizeBalancedTree (alpha = 2) vs. WeightBalancedTree (alpha = 3)
 // 理论最坏复杂度构造器
 // ============================================================================
@@ -4362,7 +4616,10 @@ int main()
         RunOrderedScenarioSuite("ZipfHot", millionDs.chunkedOrder, millionDs.zipfQueryOrder, millionDs.randomOrder, MILLION_DATA_SIZE);
         printf("===========================================================================================================================\n");
 
-        // 3. TABLE 3: 严格构造 SizeBalancedTree 的最坏 O(log N) 级联链、O(log^2 N) 多祖先旋转风暴与零滞回乒乓振荡对比 WeightBalancedTree
+        // 3. TABLE 2B: 真实生产级稳态高频删插滑动窗口 + 命中/未命中混合查询压测大表
+        RunDynamicChurnSuite(millionDs);
+
+        // 4. TABLE 3: 严格构造 SizeBalancedTree 的最坏 O(log N) 级联链、O(log^2 N) 多祖先旋转风暴与零滞回乒乓振荡对比 WeightBalancedTree
         RunSBTvsWBTTheoreticalWorstCaseBenchmark(millionDs.sortedOrder, MILLION_DATA_SIZE);
 
         FreeDatasets(millionDs);

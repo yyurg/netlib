@@ -45,6 +45,11 @@ public:
         g_oAllocator.deallocate(m_pBuckets);
     }
 
+    constexpr T const * dirty() const
+    {
+        return nullptr;
+    }
+
     bool empty() const noexcept
     {
         return m_stSize == 0;
