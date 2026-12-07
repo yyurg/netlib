@@ -27,19 +27,12 @@
 #if defined(__GNUC__) || defined(__clang__)
 #define FLAT_ALWAYS_INLINE  inline __attribute__((always_inline))
 #define FLAT_NOINLINE       __attribute__((noinline))
-#define FLAT_PREFETCH(addr) __builtin_prefetch((addr), 0, 1)
 #elif defined(_MSC_VER)
 #define FLAT_ALWAYS_INLINE  __forceinline
 #define FLAT_NOINLINE       __declspec(noinline)
-#if defined(_M_X64) || defined(_M_IX86)
-#define FLAT_PREFETCH(addr) _mm_prefetch(reinterpret_cast<char const *>(addr), _MM_HINT_T0)
-#else
-#define FLAT_PREFETCH(addr) ((void)0)
-#endif
 #else
 #define FLAT_ALWAYS_INLINE  inline
 #define FLAT_NOINLINE
-#define FLAT_PREFETCH(addr) ((void)0)
 #endif
 
 template <typename T, typename N = T>
@@ -77,11 +70,6 @@ class SimdFlatTable
             m_u8Data = static_cast<uint8_t>((d | bit) + ((d & 0x0FU) < 0x0FU));
         }
 
-        FLAT_ALWAYS_INLINE void incOverflow(hash_code_t hash) noexcept
-        {
-            incOverflowBit(Bit(hash));
-        }
-
         FLAT_ALWAYS_INLINE void decOverflow() noexcept
         {
             uint8_t const d = m_u8Data;
@@ -115,11 +103,6 @@ class SimdFlatTable
         {
             m_u8Mask |= bit;
             m_u8Count = static_cast<uint8_t>(m_u8Count + (m_u8Count < 0xFFU));
-        }
-
-        FLAT_ALWAYS_INLINE void incOverflow(hash_code_t hash) noexcept
-        {
-            incOverflowBit(Bit(hash));
         }
 
         FLAT_ALWAYS_INLINE void decOverflow() noexcept
@@ -599,23 +582,17 @@ public:
             {
                 AlignedProbeSequence newProbe(h1, m_stMask);
                 i = findEmptyAndIncOverflow(newProbe, ovfBit);
+                return insertInternal(i, h2, std::forward<Args>(args)...);
             }
-            else if (m_aSlots == nullptr || m_stSize > m_stMask) [[unlikely]]
+
+            if (m_aSlots == nullptr || m_stSize > m_stMask) [[unlikely]]
             {
                 return nullptr;
             }
-            else if (i == size_t(-1)) [[unlikely]]
-            {
-                goto label_continue_find_empty;
-            }
-            else
-            {
-                goto label_mark_found_path;
-            }
         }
-        else if (i == size_t(-1)) [[unlikely]]
+
+        if (i == size_t(-1)) [[unlikely]]
         {
-label_continue_find_empty:
             if (probe.step() != 0) [[unlikely]]
             {
                 incOverflowAlongPath(h1, homeG, g, ovfBit);
@@ -626,7 +603,6 @@ label_continue_find_empty:
         }
         else
         {
-label_mark_found_path:
             size_t const targetG = i & ~(WIDTH - 1);
             if (homeG != targetG) [[unlikely]]
             {
@@ -774,11 +750,9 @@ private:
 
     bool init(size_t stCapacity) noexcept
     {
-        static constexpr size_t OVERFLOW_ALIGN = alignof(OverflowMeta);
         static constexpr size_t SLOT_ALIGN = alignof(T);
         size_t const stGroupCount = stCapacity >> WIDTH_SHIFT;
-        size_t const stOvfOffset  = (stCapacity + (OVERFLOW_ALIGN - 1)) & ~(OVERFLOW_ALIGN - 1);
-        size_t const stMetaBytes  = stOvfOffset + stGroupCount * sizeof(OverflowMeta);
+        size_t const stMetaBytes  = stCapacity + stGroupCount * sizeof(OverflowMeta);
         void * pvMem = g_oAllocator.allocate(stMetaBytes + (SLOT_ALIGN - 1) + stCapacity * sizeof(T));
         if (pvMem == nullptr) [[unlikely]]
         {
@@ -789,7 +763,7 @@ private:
         m_stMask = stCapacity - 1;
         m_stGrowthLeft = CapacityToGrowth(stCapacity);
         m_ai8Ctrl = static_cast<int8_t *>(pvMem);
-        m_pOverflow = reinterpret_cast<OverflowMeta *>(m_ai8Ctrl + stOvfOffset);
+        m_pOverflow = reinterpret_cast<OverflowMeta *>(m_ai8Ctrl + stCapacity);
         m_aSlots = reinterpret_cast<T *>((reinterpret_cast<uintptr_t>(m_ai8Ctrl) + stMetaBytes + (SLOT_ALIGN - 1)) & ~static_cast<uintptr_t>(SLOT_ALIGN - 1));
         ::memset(m_ai8Ctrl, EMPTY, stCapacity);
         ::memset(m_pOverflow, 0, stGroupCount * sizeof(OverflowMeta));

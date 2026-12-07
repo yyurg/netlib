@@ -27,19 +27,12 @@
 #if defined(__GNUC__) || defined(__clang__)
 #define SWISS_ALWAYS_INLINE  inline __attribute__((always_inline))
 #define SWISS_NOINLINE       __attribute__((noinline))
-#define SWISS_PREFETCH(addr) __builtin_prefetch((addr), 0, 1)
 #elif defined(_MSC_VER)
 #define SWISS_ALWAYS_INLINE  __forceinline
 #define SWISS_NOINLINE       __declspec(noinline)
-#if defined(_M_X64) || defined(_M_IX86)
-#define SWISS_PREFETCH(addr) _mm_prefetch(reinterpret_cast<char const *>(addr), _MM_HINT_T0)
-#else
-#define SWISS_PREFETCH(addr) ((void)0)
-#endif
 #else
 #define SWISS_ALWAYS_INLINE  inline
 #define SWISS_NOINLINE
-#define SWISS_PREFETCH(addr) ((void)0)
 #endif
 
 template <typename T, typename N = T>
