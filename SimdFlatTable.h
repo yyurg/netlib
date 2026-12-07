@@ -48,8 +48,7 @@ class SimdFlatTable
     using hash_code_t = std::decay_t<decltype(N::Hash(std::declval<T const *>()))>;
     using ssize_t = std::make_signed_t<size_t>;
 
-    static constexpr int8_t EMPTY   = -128; // 0b10000000 (0x80)
-    static constexpr int8_t DELETED = -2;   // 0b11111110 (0xFE)
+    static constexpr int8_t EMPTY = -128; // 0b10000000 (0x80)
 
     struct OverflowMeta
     {
@@ -342,7 +341,7 @@ class SimdFlatTable
     {
 #ifdef FLAT_8BIT_FINGERPRINT
         int8_t const h2 = static_cast<int8_t>(hash);
-        return (h2 == EMPTY || h2 == DELETED) ? static_cast<int8_t>(0) : h2;
+        return (h2 == EMPTY) ? static_cast<int8_t>(0) : h2;
 #else 
         return static_cast<int8_t>(hash & 0x7F);
 #endif
@@ -883,26 +882,6 @@ private:
         }
     }
 
-    FLAT_ALWAYS_INLINE size_t findEmptyOrDeletedAndIncOverflow(AlignedProbeSequence & probe, uint8_t ovfBit) noexcept
-    {
-        for (;;)
-        {
-            size_t const g = probe.offset();
-            group_info_t group = group_make(m_ai8Ctrl + g);
-#ifdef FLAT_8BIT_FINGERPRINT
-            group_mask_t match = group_match(group, EMPTY) | group_match(group, DELETED);
-#else
-            group_mask_t match = group_match_empty(group);
-#endif
-            if (match != 0) [[likely]]
-            {
-                return g + mask_get_lsb(match);
-            }
-            m_pOverflow[g >> WIDTH_SHIFT].incOverflowBit(ovfBit);
-            probe.next();
-        }
-    }
-
     FLAT_NOINLINE bool rehashSlow()
     {
         if (m_aSlots == nullptr)
@@ -911,94 +890,8 @@ private:
         }
 
         size_t const stCapacity = m_stMask + 1;
-        if (m_stSize <= stCapacity - (stCapacity >> 2))
-        {
-            rehashInPlace();
-            return true;
-        }
-
         size_t const stNewCapacity = stCapacity << 1;
-        if (stNewCapacity > stCapacity && rehash(stNewCapacity))
-        {
-            return true;
-        }
-
-        if (static_cast<ssize_t>(m_stSize) < CapacityToGrowth(stCapacity) - m_stGrowthLeft)
-        {
-            rehashInPlace();
-            return true;
-        }
-        return false;
-    }
-
-    void rehashInPlace() noexcept
-    {
-        size_t const stCapacity = m_stMask + 1;
-        ::memset(m_pOverflow, 0, (stCapacity >> WIDTH_SHIFT) * sizeof(OverflowMeta));
-
-        int8_t * const pCtrl = m_ai8Ctrl;
-#if defined(FLAT_USE_SSE)
-        __m128i const vEmpty  = _mm_set1_epi8(EMPTY);
-        __m128i const vMask7E = _mm_set1_epi8(0x7E);
-        for (size_t g = 0; g < stCapacity; g += WIDTH)
-        {
-            __m128i ctrl    = _mm_load_si128(reinterpret_cast<__m128i const *>(pCtrl + g));
-            __m128i isEmpty = _mm_cmpeq_epi8(ctrl, vEmpty);
-            __m128i res     = _mm_or_si128(_mm_andnot_si128(isEmpty, vMask7E), vEmpty);
-            _mm_store_si128(reinterpret_cast<__m128i *>(pCtrl + g), res);
-        }
-#elif defined(FLAT_USE_NEON)
-        uint8x16_t const vEmpty  = vdupq_n_u8(static_cast<uint8_t>(EMPTY));
-        uint8x16_t const vMask7E = vdupq_n_u8(0x7EU);
-        for (size_t g = 0; g < stCapacity; g += WIDTH)
-        {
-            uint8x16_t ctrl    = vld1q_u8(reinterpret_cast<uint8_t const *>(pCtrl + g));
-            uint8x16_t isEmpty = vceqq_u8(ctrl, vEmpty);
-            uint8x16_t res     = vorrq_u8(vbicq_u8(vMask7E, isEmpty), vEmpty);
-            vst1q_u8(reinterpret_cast<uint8_t *>(pCtrl + g), res);
-        }
-#else
-        for (size_t i = 0; i < stCapacity; ++i)
-        {
-            pCtrl[i] = (pCtrl[i] != EMPTY) ? DELETED : EMPTY;
-        }
-#endif
-
-        alignas(T) unsigned char tmpBuf[sizeof(T)];
-        T * const pTmpSlot = reinterpret_cast<T *>(tmpBuf);
-        for (size_t i = 0; i < stCapacity; ++i)
-        {
-            while (pCtrl[i] == DELETED)
-            {
-                T * const pCurNode = m_aSlots + i;
-                hash_code_t const hash = N::Hash(static_cast<T const *>(pCurNode));
-                int8_t const h2 = H2(hash);
-                AlignedProbeSequence probe(H1(hash), m_stMask);
-                size_t const newIdx = findEmptyOrDeletedAndIncOverflow(probe, OverflowMeta::Bit(hash));
-
-                if ((newIdx ^ i) < WIDTH)
-                {
-                    setCtrl(i, h2);
-                    break;
-                }
-
-                T * const pTargetNode = m_aSlots + newIdx;
-                if (pCtrl[newIdx] == EMPTY)
-                {
-                    setCtrl(newIdx, h2);
-                    relocate(pTargetNode, pCurNode);
-                    setCtrl(i, EMPTY);
-                    break;
-                }
-
-                setCtrl(newIdx, h2);
-                relocate(pTmpSlot, pTargetNode);
-                relocate(pTargetNode, pCurNode);
-                relocate(pCurNode, pTmpSlot);
-            }
-        }
-
-        m_stGrowthLeft = CapacityToGrowth(stCapacity) - static_cast<ssize_t>(m_stSize);
+        return (stNewCapacity > stCapacity) && rehash(stNewCapacity);
     }
 
     bool rehash(size_t stNewCapacity)
