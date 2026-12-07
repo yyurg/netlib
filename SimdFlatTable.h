@@ -624,7 +624,7 @@ public:
         {
             decOverflowAlongPath(h1, homeG, targetG);
         }
-        removeSlotOnly(idx, pNode);
+        removeInternal(idx, pNode);
     }
 
     template <typename... Args>
@@ -654,7 +654,7 @@ public:
                         {
                             decOverflowAlongPath(h1, homeG, g);
                         }
-                        removeSlotOnly(g + s, pScan);
+                        removeInternal(g + s, pScan);
                         return true;
                     }
                     match &= match - 1;
@@ -781,7 +781,7 @@ private:
         return pNode;
     }
 
-    FLAT_ALWAYS_INLINE void removeSlotOnly(size_t i, T * pNode) noexcept
+    FLAT_ALWAYS_INLINE void removeInternal(size_t i, T * pNode) noexcept
     {
         destroy(pNode);
         --m_stSize;
@@ -799,22 +799,21 @@ private:
         if (((homeG + WIDTH) & m_stMask) == targetG) [[likely]]
         {
             m_pOverflow[homeG >> WIDTH_SHIFT].incOverflowBit(ovfBit);
+            return;
         }
-        else
+
+        AlignedProbeSequence probe(h1, m_stMask);
+        do
         {
-            AlignedProbeSequence probe(h1, m_stMask);
-            do
+            size_t const g = probe.offset();
+            if (g == targetG)
             {
-                size_t const g = probe.offset();
-                if (g == targetG)
-                {
-                    break;
-                }
-                m_pOverflow[g >> WIDTH_SHIFT].incOverflowBit(ovfBit);
-                probe.next();
+                break;
             }
-            while (probe.step() <= m_stMask);
+            m_pOverflow[g >> WIDTH_SHIFT].incOverflowBit(ovfBit);
+            probe.next();
         }
+        while (probe.step() <= m_stMask);
     }
 
     FLAT_ALWAYS_INLINE void decOverflowAlongPath(size_t h1, size_t homeG, size_t targetG) noexcept
@@ -822,22 +821,21 @@ private:
         if (((homeG + WIDTH) & m_stMask) == targetG) [[likely]]
         {
             m_pOverflow[homeG >> WIDTH_SHIFT].decOverflow();
+            return;
         }
-        else
+
+        AlignedProbeSequence probe(h1, m_stMask);
+        do
         {
-            AlignedProbeSequence probe(h1, m_stMask);
-            do
+            size_t const g = probe.offset();
+            if (g == targetG)
             {
-                size_t const g = probe.offset();
-                if (g == targetG)
-                {
-                    break;
-                }
-                m_pOverflow[g >> WIDTH_SHIFT].decOverflow();
-                probe.next();
+                break;
             }
-            while (probe.step() <= m_stMask);
+            m_pOverflow[g >> WIDTH_SHIFT].decOverflow();
+            probe.next();
         }
+        while (probe.step() <= m_stMask);
     }
 
     FLAT_ALWAYS_INLINE size_t findEmptyAndIncOverflow(AlignedProbeSequence & probe, uint8_t ovfBit) noexcept
@@ -865,7 +863,7 @@ private:
 
         size_t const stCapacity = m_stMask + 1;
         size_t const stNewCapacity = stCapacity << 1;
-        return (stNewCapacity > stCapacity) && rehash(stNewCapacity);
+        return stNewCapacity > stCapacity && rehash(stNewCapacity);
     }
 
     bool rehash(size_t stNewCapacity)
