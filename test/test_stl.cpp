@@ -1,9 +1,20 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <time.h>
 #include <sys/time.h>
 #include <type_traits>
+
+#if defined(__linux__)
+#include <sched.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#endif
 
 #include "Random.h"
 #include "Hash.h"
@@ -41,14 +52,29 @@
         }                                                                                        \
     } while (0)
 
+// 编译器乱序隔离屏障：严禁编译器将指令跨计时器边界重排
+#if defined(__GNUC__) || defined(__clang__)
+#define BENCH_BARRIER() __asm__ __volatile__("" ::: "memory")
+#elif defined(_MSC_VER)
+#include <intrin.h>
+#define BENCH_BARRIER() _ReadWriteBarrier()
+#else
+#define BENCH_BARRIER() ((void)0)
+#endif
+
 // 压测规模定义：百万级全量压测 & 性质校验规模
 #define MILLION_DATA_SIZE 1000000
 #define VERIFY_DATA_SIZE  2000
 
+// 抗抖动多轮采样次数：取 BENCH_REPEAT_ROUNDS 轮中的最小无干扰耗时（滤除 OS 中断毛刺）
+#ifndef BENCH_REPEAT_ROUNDS
+#define BENCH_REPEAT_ROUNDS 3
+#endif
+
 // 哈希冲突三档位定义
 enum class HashCollisionTier
 {
-    TIER1_LOW = 0, // 档位 1：基本零冲突 (Shift = 0, 1 Key / Hash)
+    TIER1_LOW    = 0, // 档位 1：基本零冲突 (Shift = 0, 1 Key / Hash)
     TIER2_NORMAL = 1, // 档位 2：中等冲突   (Shift = 7, ~7.5 Keys / Hash)
     TIER3_SEVERE = 2  // 档位 3：严重冲突   (Shift = 9, ~30.1 Keys / Hash)
 };
@@ -313,6 +339,116 @@ struct StackDataNode
         return reinterpret_cast<Data *>(m_buf);
     }
 };
+
+// ============================================================================
+// 抗机器抖动环境初始化：绑核、锁页、睿频预热、分配器热身、纳秒级硬件单调时钟
+// ============================================================================
+
+struct AntiJitterEnvironment
+{
+    static void StabilizeSystem() noexcept
+    {
+#if defined(__linux__)
+        // 1. 绑定当前线程到单个独立物理核（优先选择最后一个可用核，避开 Core 0 系统中断风暴）
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        long numCores = sysconf(_SC_NPROCESSORS_ONLN);
+        int targetCore = (numCores > 1) ? static_cast<int>(numCores - 1) : 0;
+        if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0)
+        {
+            for (int c = static_cast<int>(numCores) - 1; c >= 0; --c)
+            {
+                if (CPU_ISSET(c, &cpuset))
+                {
+                    targetCore = c;
+                    break;
+                }
+            }
+        }
+        cpu_set_t pinned;
+        CPU_ZERO(&pinned);
+        CPU_SET(targetCore, &pinned);
+        (void)sched_setaffinity(0, sizeof(pinned), &pinned);
+
+        // 2. 尝试锁定虚拟内存页，消除运行期缺页异常与 Swap 抖动（非特权下忽略返回值）
+        (void)mlockall(MCL_CURRENT | MCL_FUTURE);
+#endif
+
+        // 3. 预热全局内存分配器与 OS 大块物理页（避免首次评测容器承受 brk/mmap 缺页惩罚）
+        constexpr size_t WARMUP_BYTES = 64ULL * 1024ULL * 1024ULL; // 64 MB
+        void * pWarmMem = g_oAllocator.allocate(WARMUP_BYTES);
+        if (pWarmMem != nullptr)
+        {
+            ::memset(pWarmMem, 0x5A, WARMUP_BYTES);
+            BENCH_BARRIER();
+            g_oAllocator.deallocate(pWarmMem);
+        }
+
+        // 4. CPU 睿频拉升预热（让 CPU 从 C-State / P-State 节能频段稳定爬升至最高满血频率）
+        uint64_t acc = 0x123456789ABCDEF0ULL;
+        for (uint64_t i = 0; i < 25000000ULL; ++i)
+        {
+            acc ^= (acc << 13) + i;
+            acc ^= (acc >> 7);
+        }
+        BENCH_BARRIER();
+        if (acc == 0) printf(" ");
+    }
+
+    // 把节点数组预热进 L2/L3 Cache，确保每次测评容器前的输入数据缓存热度完全一致
+    static void WarmInputNodes(Data * const arr[], int length) noexcept
+    {
+        size_t sum = 0;
+        for (int i = 0; i < length; ++i)
+        {
+            sum += static_cast<size_t>(arr[i]->key) ^ arr[i]->hash;
+        }
+        BENCH_BARRIER();
+        if (sum == 123456789UL)
+        {
+            BENCH_BARRIER();
+        }
+    }
+};
+
+// 高精度纳秒级单调时钟（优先使用 CLOCK_MONOTONIC_RAW 绕过 NTP 频率微调）
+inline double NowMilliseconds() noexcept
+{
+#if defined(CLOCK_MONOTONIC_RAW)
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return static_cast<double>(ts.tv_sec) * 1000.0 + static_cast<double>(ts.tv_nsec) * 1e-6;
+#elif defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<double>(ts.tv_sec) * 1000.0 + static_cast<double>(ts.tv_nsec) * 1e-6;
+#else
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    return (tv.tv_sec * 1000.0) + (tv.tv_usec / 1000.0);
+#endif
+}
+
+template <typename Fn>
+double MeasureMs(Fn fn)
+{
+    BENCH_BARRIER();
+    double t1 = NowMilliseconds();
+    BENCH_BARRIER();
+    fn();
+    BENCH_BARRIER();
+    double t2 = NowMilliseconds();
+    BENCH_BARRIER();
+    return t2 - t1;
+}
+
+template <typename Fn>
+void RunWithClock(char const * desc, Fn fn)
+{
+    double cost = MeasureMs(fn);
+    printf("    %-22s : %9.3f ms\n", desc, cost);
+    fflush(stdout);
+}
 
 // ============================================================================
 // 树、跳表、哈希表、堆 —— 严格数据结构性质检查器 (Property & Invariant Checkers)
@@ -1047,28 +1183,8 @@ struct HeapChecker
 };
 
 // ============================================================================
-// 计时与五大特化数据集生成器（Random / Sequential / ZigZag / BitRev / ZipfHot）
+// 五大特化数据集生成器（Random / Sequential / ZigZag / BitRev / ZipfHot）
 // ============================================================================
-
-template <typename Fn>
-double MeasureMs(Fn fn)
-{
-    struct timeval t1, t2;
-    gettimeofday(&t1, nullptr);
-    fn();
-    gettimeofday(&t2, nullptr);
-    double d1 = (t1.tv_sec * 1000.0) + (t1.tv_usec / 1000.0);
-    double d2 = (t2.tv_sec * 1000.0) + (t2.tv_usec / 1000.0);
-    return d2 - d1;
-}
-
-template <typename Fn>
-void RunWithClock(char const * desc, Fn fn)
-{
-    double cost = MeasureMs(fn);
-    printf("    %-22s : %9.3f ms\n", desc, cost);
-    fflush(stdout);
-}
 
 void RestoreSkipListLevels(Data * nodes[], int length) noexcept
 {
@@ -1636,7 +1752,7 @@ void TestHashTables(Data * nodes[], int n)
             VERIFY(stMoved.empty() && stMoved.head() == nullptr);
         }
 
-        // 2. SimdFlatTable (Boost 15-Way Interleaved SIMD + Overflow Bit Tombstone-Free)
+        // 2. SimdFlatTable
         {
             SimdFlatTable<DataProxy> ft(64);
             VERIFY(ft.empty() && ft.size() == 0 && ft.head() == nullptr);
@@ -1687,7 +1803,7 @@ void TestHashTables(Data * nodes[], int n)
             VERIFY(ftMoved.empty() && ftMoved.head() == nullptr);
         }
 
-        // 3. RobinHoodTable (Robin-Hood 8B Index Bucket + 100% Contiguous Dense Array)
+        // 3. RobinHoodTable
         {
             RobinHoodTable<DataProxy> dm(64);
             VERIFY(dm.empty() && dm.size() == 0 && dm.head() == nullptr && dm.tail() == nullptr);
@@ -2613,8 +2729,16 @@ void TestCascadingAdversarialTopologies()
 }
 
 // ============================================================================
-// PHASE 3: 百万级 (N = 1,000,000) 全景大表 (链表/堆 vs 三档冲突哈希 vs 五大特化负载树/跳表)
+// PHASE 3: 百万级 (N = 1,000,000) 全景大表 (采用 Best-of-N 多轮采样滤除系统中断抖动)
 // ============================================================================
+
+inline void KeepMinSample(double & bestVal, double sampleVal) noexcept
+{
+    if (sampleVal >= 0.0 && (bestVal <= 0.0 || sampleVal < bestVal))
+    {
+        bestVal = sampleVal;
+    }
+}
 
 struct LinearOrHeapRow
 {
@@ -2625,12 +2749,23 @@ struct LinearOrHeapRow
     double popHeadMs;
     double pushHeadMs;
     double popTailMs;
+
+    void mergeMin(LinearOrHeapRow const & sample) noexcept
+    {
+        KeepMinSample(pushTailMs, sample.pushTailMs);
+        KeepMinSample(forwardMs,  sample.forwardMs);
+        KeepMinSample(backwardMs, sample.backwardMs);
+        KeepMinSample(popHeadMs,  sample.popHeadMs);
+        KeepMinSample(pushHeadMs, sample.pushHeadMs);
+        KeepMinSample(popTailMs,  sample.popTailMs);
+    }
 };
 
 void PrintLinearAndHeapHeader(int count)
 {
     printf("\n===========================================================================================================\n");
-    printf(" TABLE 1: Million-Scale Lists / Stacks / Queues vs. Heaps Comparison (N = %d)\n", count);
+    printf(" TABLE 1: Million-Scale Lists / Stacks / Queues vs. Heaps Comparison (N = %d, Best of %d Runs)\n",
+           count, BENCH_REPEAT_ROUNDS);
     printf("===========================================================================================================\n");
     printf(" %-28s | %11s | %11s | %11s | %11s | %11s | %11s\n",
            "Container [Category]", "push/Tail", "forward", "backward", "pop/Head", "pushHead", "popTail");
@@ -2659,127 +2794,151 @@ void PrintLinearOrHeapRow(LinearOrHeapRow const & r)
 template <typename StackType, bool HasForward = true>
 LinearOrHeapRow ProfileStack(char const * label, Data * nodes[], int length)
 {
-    LinearOrHeapRow r{label, 0, -1.0, -1.0, 0, -1.0, -1.0};
-    StackType stack;
-    r.pushTailMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) stack.push(nodes[i]);
-    });
-    if constexpr (HasForward)
+    AntiJitterEnvironment::WarmInputNodes(nodes, length);
+    LinearOrHeapRow best{label, 0, -1.0, -1.0, 0, -1.0, -1.0};
+    for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
     {
-        r.forwardMs = MeasureMs([&]() {
-            int c = 0;
-            for (Data * p = stack.head(); p != stack.dirty(); p = stack.forward(p)) ++c;
-            VERIFY(c == length);
+        LinearOrHeapRow r{label, 0, -1.0, -1.0, 0, -1.0, -1.0};
+        StackType stack;
+        r.pushTailMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) stack.push(nodes[i]);
         });
-    }
-    r.popHeadMs = MeasureMs([&]() {
-        for (int i = length - 1; i >= 0; --i)
+        if constexpr (HasForward)
         {
-            Data * p = stack.pop();
-            VERIFY(p == nodes[i]);
+            r.forwardMs = MeasureMs([&]() {
+                int c = 0;
+                for (Data * p = stack.head(); p != stack.dirty(); p = stack.forward(p)) ++c;
+                VERIFY(c == length);
+            });
         }
-    });
-    return r;
+        r.popHeadMs = MeasureMs([&]() {
+            for (int i = length - 1; i >= 0; --i)
+            {
+                Data * p = stack.pop();
+                VERIFY(p == nodes[i]);
+            }
+        });
+        best.mergeMin(r);
+    }
+    return best;
 }
 
 template <typename QueueType, bool HasBidirectional>
 LinearOrHeapRow ProfileQueue(char const * label, Data * nodes[], int length)
 {
-    LinearOrHeapRow r{label, 0, 0, -1.0, 0, -1.0, -1.0};
-    QueueType queue;
-    r.pushTailMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) queue.pushTail(nodes[i]);
-    });
-    r.forwardMs = MeasureMs([&]() {
-        Data const * pDirty = queue.dirty();
-        int i = 0;
-        for (Data * p = queue.head(); p != pDirty; p = queue.forward(p))
-        {
-            VERIFY(p == nodes[i++]);
-        }
-        VERIFY(i == length);
-    });
-    if constexpr (HasBidirectional)
+    AntiJitterEnvironment::WarmInputNodes(nodes, length);
+    LinearOrHeapRow best{label, 0, 0, -1.0, 0, -1.0, -1.0};
+    for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
     {
-        r.backwardMs = MeasureMs([&]() {
+        LinearOrHeapRow r{label, 0, 0, -1.0, 0, -1.0, -1.0};
+        QueueType queue;
+        r.pushTailMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) queue.pushTail(nodes[i]);
+        });
+        r.forwardMs = MeasureMs([&]() {
             Data const * pDirty = queue.dirty();
-            int i = length - 1;
-            for (Data * p = queue.tail(); p != pDirty; p = queue.backward(p))
+            int i = 0;
+            for (Data * p = queue.head(); p != pDirty; p = queue.forward(p))
             {
-                VERIFY(p == nodes[i--]);
+                VERIFY(p == nodes[i++]);
             }
-            VERIFY(i == -1);
+            VERIFY(i == length);
         });
-    }
-    r.popHeadMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
+        if constexpr (HasBidirectional)
         {
-            Data * p = queue.popHead();
-            VERIFY(p == nodes[i]);
+            r.backwardMs = MeasureMs([&]() {
+                Data const * pDirty = queue.dirty();
+                int i = length - 1;
+                for (Data * p = queue.tail(); p != pDirty; p = queue.backward(p))
+                {
+                    VERIFY(p == nodes[i--]);
+                }
+                VERIFY(i == -1);
+            });
         }
-    });
-    if constexpr (HasBidirectional)
-    {
-        r.pushHeadMs = MeasureMs([&]() {
-            for (int i = 0; i < length; ++i) queue.pushHead(nodes[i]);
-        });
-        r.popTailMs = MeasureMs([&]() {
+        r.popHeadMs = MeasureMs([&]() {
             for (int i = 0; i < length; ++i)
             {
-                Data * p = queue.popTail();
+                Data * p = queue.popHead();
                 VERIFY(p == nodes[i]);
             }
         });
+        if constexpr (HasBidirectional)
+        {
+            r.pushHeadMs = MeasureMs([&]() {
+                for (int i = 0; i < length; ++i) queue.pushHead(nodes[i]);
+            });
+            r.popTailMs = MeasureMs([&]() {
+                for (int i = 0; i < length; ++i)
+                {
+                    Data * p = queue.popTail();
+                    VERIFY(p == nodes[i]);
+                }
+            });
+        }
+        best.mergeMin(r);
     }
-    return r;
+    return best;
 }
 
 LinearOrHeapRow ProfileFlushQueue(char const * label, Data * nodes[], int length)
 {
-    LinearOrHeapRow r{label, 0, 0, -1.0, 0, -1.0, -1.0};
-    FlushQueue<Data> fq;
-    SlistStack<Data> list;
-    r.pushTailMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) fq.push(nodes[i]);
-    });
-    r.popHeadMs = MeasureMs([&]() {
-        list = fq.flush();
-    });
-    r.forwardMs = MeasureMs([&]() {
-        int i = 0;
-        for (Data * p = list.head(); p != list.dirty(); p = list.forward(p))
-        {
-            VERIFY(p == nodes[i++]);
-        }
-        VERIFY(i == length);
-    });
-    return r;
+    AntiJitterEnvironment::WarmInputNodes(nodes, length);
+    LinearOrHeapRow best{label, 0, 0, -1.0, 0, -1.0, -1.0};
+    for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
+    {
+        LinearOrHeapRow r{label, 0, 0, -1.0, 0, -1.0, -1.0};
+        FlushQueue<Data> fq;
+        SlistStack<Data> list;
+        r.pushTailMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) fq.push(nodes[i]);
+        });
+        r.popHeadMs = MeasureMs([&]() {
+            list = fq.flush();
+        });
+        r.forwardMs = MeasureMs([&]() {
+            int i = 0;
+            for (Data * p = list.head(); p != list.dirty(); p = list.forward(p))
+            {
+                VERIFY(p == nodes[i++]);
+            }
+            VERIFY(i == length);
+        });
+        best.mergeMin(r);
+    }
+    return best;
 }
 
 template <typename HeapType>
 LinearOrHeapRow ProfileHeap(char const * label, Data * nodes[], int length)
 {
-    LinearOrHeapRow r{label, 0, -1.0, -1.0, 0, -1.0, -1.0};
-    HeapType heap;
-    r.pushTailMs = MeasureMs([&]() {
-        int topVal = length;
-        for (int i = 0; i < length; ++i)
-        {
-            Data * p = nodes[i];
-            if (p->value < topVal) topVal = p->value;
-            heap.push(p);
-            VERIFY(heap.top()->value == topVal);
-        }
-    });
-    r.popHeadMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            VERIFY(heap.top()->value == i);
-            heap.pop();
-        }
-        VERIFY(heap.empty());
-    });
-    return r;
+    AntiJitterEnvironment::WarmInputNodes(nodes, length);
+    LinearOrHeapRow best{label, 0, -1.0, -1.0, 0, -1.0, -1.0};
+    for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
+    {
+        LinearOrHeapRow r{label, 0, -1.0, -1.0, 0, -1.0, -1.0};
+        HeapType heap;
+        r.pushTailMs = MeasureMs([&]() {
+            int topVal = length;
+            for (int i = 0; i < length; ++i)
+            {
+                Data * p = nodes[i];
+                if (p->value < topVal) topVal = p->value;
+                heap.push(p);
+                VERIFY(heap.top()->value == topVal);
+            }
+        });
+        r.popHeadMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                VERIFY(heap.top()->value == i);
+                heap.pop();
+            }
+            VERIFY(heap.empty());
+        });
+        best.mergeMin(r);
+    }
+    return best;
 }
 
 struct AssociativeRow
@@ -2792,12 +2951,23 @@ struct AssociativeRow
     double eraseKeyMs;
     double insertMs;
     double removePtrMs;
+
+    void mergeMin(AssociativeRow const & sample) noexcept
+    {
+        KeepMinSample(assignMs,    sample.assignMs);
+        KeepMinSample(searchMs,    sample.searchMs);
+        KeepMinSample(geBoundMs,   sample.geBoundMs);
+        KeepMinSample(forwardMs,   sample.forwardMs);
+        KeepMinSample(eraseKeyMs,  sample.eraseKeyMs);
+        KeepMinSample(insertMs,    sample.insertMs);
+        KeepMinSample(removePtrMs, sample.removePtrMs);
+    }
 };
 
 void PrintAssociativeHeader(char const * title, int count)
 {
     printf("\n====================================================================================================================\n");
-    printf(" %s (N = %d)\n", title, count);
+    printf(" %s (N = %d, Best of %d Runs)\n", title, count, BENCH_REPEAT_ROUNDS);
     printf("====================================================================================================================\n");
     printf(" %-30s | %10s | %10s | %10s | %10s | %10s | %10s | %10s\n",
            "Container [Scenario / Tier]", "assign(ms)", "search(ms)", "geBound(ms)", "forward(ms)", "erase(ms)", "insert(ms)", "remove(ms)");
@@ -2821,406 +2991,468 @@ void PrintAssociativeRow(AssociativeRow const & r)
 
 AssociativeRow ProfileSwissTable(char const * label, Data * arr[], int length)
 {
-    AssociativeRow r{label, 0, 0, -1.0, 0, 0, 0, 0};
-    SwissTable<DataProxy> map;
-    r.assignMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.assign(nullptr, arr[i]);
-            VERIFY(p->m_pData == arr[i]);
-        }
-    });
-    r.searchMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.search(arr[i]->key);
-            VERIFY(p->m_pData == arr[i]);
-        }
-    });
-    r.forwardMs = MeasureMs([&]() {
-        int c = 0;
-        for (DataProxy * p = map.head(); p != map.dirty(); p = map.forward(p)) ++c;
-        VERIFY(c == length);
-    });
-    r.eraseKeyMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            bool ok = map.erase(arr[i]->key);
-            VERIFY(ok);
-        }
-    });
-    r.insertMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) map.insert(arr[i]);
-    });
-    r.removePtrMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.search(arr[i]->key);
-            map.remove(p);
-        }
-    });
-    return r;
+    AntiJitterEnvironment::WarmInputNodes(arr, length);
+    AssociativeRow best{label, 0, 0, -1.0, 0, 0, 0, 0};
+    for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
+    {
+        AssociativeRow r{label, 0, 0, -1.0, 0, 0, 0, 0};
+        SwissTable<DataProxy> map;
+        r.assignMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.assign(nullptr, arr[i]);
+                VERIFY(p->m_pData == arr[i]);
+            }
+        });
+        r.searchMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.search(arr[i]->key);
+                VERIFY(p->m_pData == arr[i]);
+            }
+        });
+        r.forwardMs = MeasureMs([&]() {
+            int c = 0;
+            for (DataProxy * p = map.head(); p != map.dirty(); p = map.forward(p)) ++c;
+            VERIFY(c == length);
+        });
+        r.eraseKeyMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                bool ok = map.erase(arr[i]->key);
+                VERIFY(ok);
+            }
+        });
+        r.insertMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) map.insert(arr[i]);
+        });
+        r.removePtrMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.search(arr[i]->key);
+                map.remove(p);
+            }
+        });
+        best.mergeMin(r);
+    }
+    return best;
 }
 
 AssociativeRow ProfileSimdFlatTable(char const * label, Data * arr[], int length)
 {
-    AssociativeRow r{label, 0, 0, -1.0, 0, 0, 0, 0};
-    SimdFlatTable<DataProxy> map;
-    r.assignMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.assign(nullptr, arr[i]);
-            VERIFY(p->m_pData == arr[i]);
-        }
-    });
-    r.searchMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.search(arr[i]->key);
-            VERIFY(p->m_pData == arr[i]);
-        }
-    });
-    r.forwardMs = MeasureMs([&]() {
-        int c = 0;
-        for (DataProxy * p = map.head(); p != map.dirty(); p = map.forward(p)) ++c;
-        VERIFY(c == length);
-    });
-    r.eraseKeyMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            bool ok = map.erase(arr[i]->key);
-            VERIFY(ok);
-        }
-    });
-    r.insertMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) map.insert(arr[i]);
-    });
-    r.removePtrMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.search(arr[i]->key);
-            map.remove(p);
-        }
-    });
-    return r;
+    AntiJitterEnvironment::WarmInputNodes(arr, length);
+    AssociativeRow best{label, 0, 0, -1.0, 0, 0, 0, 0};
+    for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
+    {
+        AssociativeRow r{label, 0, 0, -1.0, 0, 0, 0, 0};
+        SimdFlatTable<DataProxy> map;
+        r.assignMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.assign(nullptr, arr[i]);
+                VERIFY(p->m_pData == arr[i]);
+            }
+        });
+        r.searchMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.search(arr[i]->key);
+                VERIFY(p->m_pData == arr[i]);
+            }
+        });
+        r.forwardMs = MeasureMs([&]() {
+            int c = 0;
+            for (DataProxy * p = map.head(); p != map.dirty(); p = map.forward(p)) ++c;
+            VERIFY(c == length);
+        });
+        r.eraseKeyMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                bool ok = map.erase(arr[i]->key);
+                VERIFY(ok);
+            }
+        });
+        r.insertMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) map.insert(arr[i]);
+        });
+        r.removePtrMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.search(arr[i]->key);
+                map.remove(p);
+            }
+        });
+        best.mergeMin(r);
+    }
+    return best;
 }
 
 AssociativeRow ProfileRobinHoodTable(char const * label, Data * arr[], int length)
 {
-    AssociativeRow r{label, 0, 0, -1.0, 0, 0, 0, 0};
-    RobinHoodTable<DataProxy> map;
-    r.assignMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.assign(nullptr, arr[i]);
-            VERIFY(p->m_pData == arr[i]);
-        }
-    });
-    r.searchMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.search(arr[i]->key);
-            VERIFY(p->m_pData == arr[i]);
-        }
-    });
-    r.forwardMs = MeasureMs([&]() {
-        int c = 0;
-        for (DataProxy * p = map.head(); p != map.dirty(); p = map.forward(p)) ++c;
-        VERIFY(c == length);
-    });
-    r.eraseKeyMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            bool ok = map.erase(arr[i]->key);
-            VERIFY(ok);
-        }
-    });
-    r.insertMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) map.insert(arr[i]);
-    });
-    r.removePtrMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.search(arr[i]->key);
-            map.remove(p);
-        }
-    });
-    return r;
+    AntiJitterEnvironment::WarmInputNodes(arr, length);
+    AssociativeRow best{label, 0, 0, -1.0, 0, 0, 0, 0};
+    for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
+    {
+        AssociativeRow r{label, 0, 0, -1.0, 0, 0, 0, 0};
+        RobinHoodTable<DataProxy> map;
+        r.assignMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.assign(nullptr, arr[i]);
+                VERIFY(p->m_pData == arr[i]);
+            }
+        });
+        r.searchMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.search(arr[i]->key);
+                VERIFY(p->m_pData == arr[i]);
+            }
+        });
+        r.forwardMs = MeasureMs([&]() {
+            int c = 0;
+            for (DataProxy * p = map.head(); p != map.dirty(); p = map.forward(p)) ++c;
+            VERIFY(c == length);
+        });
+        r.eraseKeyMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                bool ok = map.erase(arr[i]->key);
+                VERIFY(ok);
+            }
+        });
+        r.insertMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) map.insert(arr[i]);
+        });
+        r.removePtrMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.search(arr[i]->key);
+                map.remove(p);
+            }
+        });
+        best.mergeMin(r);
+    }
+    return best;
 }
 
 AssociativeRow ProfileUlistTable(char const * label, Data * arr[], int length)
 {
-    AssociativeRow r{label, 0, 0, -1.0, 0, 0, 0, 0};
-    UlistTable<Data> map;
-    r.assignMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            Data * p = map.assign(nullptr, arr[i]);
-            VERIFY(p == arr[i]);
-        }
-    });
-    r.searchMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            Data * p = map.search(arr[i]->key);
-            VERIFY(p == arr[i]);
-        }
-    });
-    r.forwardMs = MeasureMs([&]() {
-        int c = 0;
-        for (Data * p = map.head(); p != map.dirty(); p = map.forward(p)) ++c;
-        VERIFY(c == length);
-    });
-    r.eraseKeyMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            Data * p = map.erase(arr[i]->key);
-            VERIFY(p == arr[i]);
-        }
-    });
-    r.insertMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) map.insert(arr[i]);
-    });
-    r.removePtrMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) map.remove(arr[i]);
-    });
-    return r;
-}
-
-AssociativeRow ProfileHlistTable(char const * label, Data * arr[], int length)
-{
-    AssociativeRow r{label, 0, 0, -1.0, 0, 0, 0, 0};
-    HlistTable<Data> map;
-    r.assignMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            Data * p = map.assign(nullptr, arr[i]);
-            VERIFY(p == arr[i]);
-        }
-    });
-    r.searchMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            Data * p = map.search(arr[i]->key);
-            VERIFY(p == arr[i]);
-        }
-    });
-    r.forwardMs = MeasureMs([&]() {
-        int c = 0;
-        for (size_t j = 0; j < map.capacity(); ++j)
-        {
-            auto & b = map.bucket(j);
-            for (Data * p = b.head(); p != b.dirty(); p = b.forward(p)) ++c;
-        }
-        VERIFY(c == length);
-    });
-    r.eraseKeyMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            Data * p = map.erase(arr[i]->key);
-            VERIFY(p == arr[i]);
-        }
-    });
-    r.insertMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) map.insert(arr[i]);
-    });
-    r.removePtrMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) map.remove(arr[i]);
-    });
-    return r;
-}
-
-AssociativeRow ProfileSlistTable(char const * label, Data * arr[], int length)
-{
-    AssociativeRow r{label, 0, 0, -1.0, 0, 0, 0, 0};
-    SlistTable<Data> map;
-    r.assignMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            Data * p = map.assign(nullptr, arr[i]);
-            VERIFY(p == arr[i]);
-        }
-    });
-    r.searchMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            Data * p = map.search(arr[i]->key);
-            VERIFY(p == arr[i]);
-        }
-    });
-    r.forwardMs = MeasureMs([&]() {
-        int c = 0;
-        for (size_t j = 0; j < map.capacity(); ++j)
-        {
-            auto & b = map.bucket(j);
-            for (Data * p = b.head(); p != b.dirty(); p = b.forward(p)) ++c;
-        }
-        VERIFY(c == length);
-    });
-    r.eraseKeyMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            Data * p = map.erase(arr[i]->key);
-            VERIFY(p == arr[i]);
-        }
-    });
-    r.insertMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) map.insert(arr[i]);
-    });
-    r.removePtrMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) map.remove(arr[i]);
-    });
-    return r;
-}
-
-__attribute__((noinline)) AssociativeRow ProfileBPlusTree(char const * label, Data * buildArr[], Data * queryArr[], int length)
-{
-    AssociativeRow r{label, 0, 0, 0, 0, 0, 0, 0};
-    BPlusTree<DataProxy> map;
-    r.assignMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.assign(nullptr, buildArr[i]);
-            VERIFY(p->m_pData == buildArr[i]);
-        }
-    });
-    r.searchMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.search(queryArr[i]->key);
-            VERIFY(p->m_pData == queryArr[i]);
-        }
-    });
-    r.geBoundMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.greaterEqualBound(queryArr[i]->key);
-            VERIFY(p->m_pData == queryArr[i]);
-        }
-    });
-    r.forwardMs = MeasureMs([&]() {
-        int c = 0;
-        for (DataProxy * p = map.head(); p != map.dirty(); p = map.forward(p)) ++c;
-        VERIFY(c == length);
-    });
-    r.eraseKeyMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            bool ok = map.erase(buildArr[i]->key);
-            VERIFY(ok);
-        }
-    });
-    r.insertMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) map.insert(buildArr[i]);
-    });
-    r.removePtrMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.search(buildArr[i]->key);
-            map.remove(p);
-        }
-    });
-    return r;
-}
-
-__attribute__((noinline)) AssociativeRow ProfileRadixTree(char const * label, Data * buildArr[], Data * queryArr[], int length)
-{
-    AssociativeRow r{label, 0, 0, 0, 0, 0, 0, 0};
-    RadixTree<DataProxy> map;
-    r.assignMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.assign(nullptr, buildArr[i]);
-            VERIFY(p->m_pData == buildArr[i]);
-        }
-    });
-    r.searchMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.search(queryArr[i]->key);
-            VERIFY(p->m_pData == queryArr[i]);
-        }
-    });
-    r.geBoundMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.greaterEqualBound(queryArr[i]->key);
-            VERIFY(p->m_pData == queryArr[i]);
-        }
-    });
-    r.forwardMs = MeasureMs([&]() {
-        int c = 0;
-        for (DataProxy * p = map.head(); p != map.dirty(); p = map.forward(p)) ++c;
-        VERIFY(c == length);
-    });
-    r.eraseKeyMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            bool ok = map.erase(buildArr[i]->key);
-            VERIFY(ok);
-        }
-    });
-    r.insertMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) map.insert(buildArr[i]);
-    });
-    r.removePtrMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            DataProxy * p = map.search(buildArr[i]->key);
-            map.remove(p);
-        }
-    });
-    return r;
-}
-
-template <typename TreeType, bool HasForward = true>
-__attribute__((noinline)) AssociativeRow ProfileOrderedContainer(char const * label, Data * buildArr[], Data * queryArr[], int length)
-{
-    AssociativeRow r{label, 0, 0, 0, -1.0, 0, 0, 0};
-    TreeType map;
-    r.assignMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            Data * p = map.assign(nullptr, buildArr[i]);
-            VERIFY(p == buildArr[i]);
-        }
-    });
-    r.searchMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            Data * p = map.search(queryArr[i]->key);
-            VERIFY(p == queryArr[i]);
-        }
-    });
-    r.geBoundMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
-        {
-            Data * p = map.greaterEqualBound(queryArr[i]->key);
-            VERIFY(p == queryArr[i]);
-        }
-    });
-    if constexpr (HasForward)
+    AntiJitterEnvironment::WarmInputNodes(arr, length);
+    AssociativeRow best{label, 0, 0, -1.0, 0, 0, 0, 0};
+    for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
     {
+        AssociativeRow r{label, 0, 0, -1.0, 0, 0, 0, 0};
+        UlistTable<Data> map;
+        r.assignMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                Data * p = map.assign(nullptr, arr[i]);
+                VERIFY(p == arr[i]);
+            }
+        });
+        r.searchMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                Data * p = map.search(arr[i]->key);
+                VERIFY(p == arr[i]);
+            }
+        });
         r.forwardMs = MeasureMs([&]() {
             int c = 0;
             for (Data * p = map.head(); p != map.dirty(); p = map.forward(p)) ++c;
             VERIFY(c == length);
         });
+        r.eraseKeyMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                Data * p = map.erase(arr[i]->key);
+                VERIFY(p == arr[i]);
+            }
+        });
+        r.insertMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) map.insert(arr[i]);
+        });
+        r.removePtrMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) map.remove(arr[i]);
+        });
+        best.mergeMin(r);
     }
-    r.eraseKeyMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i)
+    return best;
+}
+
+AssociativeRow ProfileHlistTable(char const * label, Data * arr[], int length)
+{
+    AntiJitterEnvironment::WarmInputNodes(arr, length);
+    AssociativeRow best{label, 0, 0, -1.0, 0, 0, 0, 0};
+    for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
+    {
+        AssociativeRow r{label, 0, 0, -1.0, 0, 0, 0, 0};
+        HlistTable<Data> map;
+        r.assignMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                Data * p = map.assign(nullptr, arr[i]);
+                VERIFY(p == arr[i]);
+            }
+        });
+        r.searchMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                Data * p = map.search(arr[i]->key);
+                VERIFY(p == arr[i]);
+            }
+        });
+        r.forwardMs = MeasureMs([&]() {
+            int c = 0;
+            for (size_t j = 0; j < map.capacity(); ++j)
+            {
+                auto & b = map.bucket(j);
+                for (Data * p = b.head(); p != b.dirty(); p = b.forward(p)) ++c;
+            }
+            VERIFY(c == length);
+        });
+        r.eraseKeyMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                Data * p = map.erase(arr[i]->key);
+                VERIFY(p == arr[i]);
+            }
+        });
+        r.insertMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) map.insert(arr[i]);
+        });
+        r.removePtrMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) map.remove(arr[i]);
+        });
+        best.mergeMin(r);
+    }
+    return best;
+}
+
+AssociativeRow ProfileSlistTable(char const * label, Data * arr[], int length)
+{
+    AntiJitterEnvironment::WarmInputNodes(arr, length);
+    AssociativeRow best{label, 0, 0, -1.0, 0, 0, 0, 0};
+    for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
+    {
+        AssociativeRow r{label, 0, 0, -1.0, 0, 0, 0, 0};
+        SlistTable<Data> map;
+        r.assignMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                Data * p = map.assign(nullptr, arr[i]);
+                VERIFY(p == arr[i]);
+            }
+        });
+        r.searchMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                Data * p = map.search(arr[i]->key);
+                VERIFY(p == arr[i]);
+            }
+        });
+        r.forwardMs = MeasureMs([&]() {
+            int c = 0;
+            for (size_t j = 0; j < map.capacity(); ++j)
+            {
+                auto & b = map.bucket(j);
+                for (Data * p = b.head(); p != b.dirty(); p = b.forward(p)) ++c;
+            }
+            VERIFY(c == length);
+        });
+        r.eraseKeyMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                Data * p = map.erase(arr[i]->key);
+                VERIFY(p == arr[i]);
+            }
+        });
+        r.insertMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) map.insert(arr[i]);
+        });
+        r.removePtrMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) map.remove(arr[i]);
+        });
+        best.mergeMin(r);
+    }
+    return best;
+}
+
+__attribute__((noinline)) AssociativeRow ProfileBPlusTree(char const * label, Data * buildArr[], Data * queryArr[], int length)
+{
+    AntiJitterEnvironment::WarmInputNodes(buildArr, length);
+    AssociativeRow best{label, 0, 0, 0, 0, 0, 0, 0};
+    for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
+    {
+        AssociativeRow r{label, 0, 0, 0, 0, 0, 0, 0};
+        BPlusTree<DataProxy> map;
+        r.assignMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.assign(nullptr, buildArr[i]);
+                VERIFY(p->m_pData == buildArr[i]);
+            }
+        });
+        r.searchMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.search(queryArr[i]->key);
+                VERIFY(p->m_pData == queryArr[i]);
+            }
+        });
+        r.geBoundMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.greaterEqualBound(queryArr[i]->key);
+                VERIFY(p->m_pData == queryArr[i]);
+            }
+        });
+        r.forwardMs = MeasureMs([&]() {
+            int c = 0;
+            for (DataProxy * p = map.head(); p != map.dirty(); p = map.forward(p)) ++c;
+            VERIFY(c == length);
+        });
+        r.eraseKeyMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                bool ok = map.erase(buildArr[i]->key);
+                VERIFY(ok);
+            }
+        });
+        r.insertMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) map.insert(buildArr[i]);
+        });
+        r.removePtrMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.search(buildArr[i]->key);
+                map.remove(p);
+            }
+        });
+        best.mergeMin(r);
+    }
+    return best;
+}
+
+__attribute__((noinline)) AssociativeRow ProfileRadixTree(char const * label, Data * buildArr[], Data * queryArr[], int length)
+{
+    AntiJitterEnvironment::WarmInputNodes(buildArr, length);
+    AssociativeRow best{label, 0, 0, 0, 0, 0, 0, 0};
+    for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
+    {
+        AssociativeRow r{label, 0, 0, 0, 0, 0, 0, 0};
+        RadixTree<DataProxy> map;
+        r.assignMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.assign(nullptr, buildArr[i]);
+                VERIFY(p->m_pData == buildArr[i]);
+            }
+        });
+        r.searchMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.search(queryArr[i]->key);
+                VERIFY(p->m_pData == queryArr[i]);
+            }
+        });
+        r.geBoundMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.greaterEqualBound(queryArr[i]->key);
+                VERIFY(p->m_pData == queryArr[i]);
+            }
+        });
+        r.forwardMs = MeasureMs([&]() {
+            int c = 0;
+            for (DataProxy * p = map.head(); p != map.dirty(); p = map.forward(p)) ++c;
+            VERIFY(c == length);
+        });
+        r.eraseKeyMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                bool ok = map.erase(buildArr[i]->key);
+                VERIFY(ok);
+            }
+        });
+        r.insertMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) map.insert(buildArr[i]);
+        });
+        r.removePtrMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                DataProxy * p = map.search(buildArr[i]->key);
+                map.remove(p);
+            }
+        });
+        best.mergeMin(r);
+    }
+    return best;
+}
+
+template <typename TreeType, bool HasForward = true, bool IsSkipList = false>
+__attribute__((noinline)) AssociativeRow ProfileOrderedContainer(char const * label, Data * buildArr[], Data * queryArr[], Data * allNodes[], int length)
+{
+    AntiJitterEnvironment::WarmInputNodes(buildArr, length);
+    AssociativeRow best{label, 0, 0, 0, -1.0, 0, 0, 0};
+    for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
+    {
+        if constexpr (IsSkipList)
         {
-            Data * p = map.erase(buildArr[i]->key);
-            VERIFY(p == buildArr[i]);
+            RestoreSkipListLevels(allNodes, length);
         }
-    });
-    r.insertMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) map.insert(buildArr[i]);
-    });
-    r.removePtrMs = MeasureMs([&]() {
-        for (int i = 0; i < length; ++i) map.remove(buildArr[i]);
-    });
-    return r;
+        AssociativeRow r{label, 0, 0, 0, -1.0, 0, 0, 0};
+        TreeType map;
+        r.assignMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                Data * p = map.assign(nullptr, buildArr[i]);
+                VERIFY(p == buildArr[i]);
+            }
+        });
+        r.searchMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                Data * p = map.search(queryArr[i]->key);
+                VERIFY(p == queryArr[i]);
+            }
+        });
+        r.geBoundMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                Data * p = map.greaterEqualBound(queryArr[i]->key);
+                VERIFY(p == queryArr[i]);
+            }
+        });
+        if constexpr (HasForward)
+        {
+            r.forwardMs = MeasureMs([&]() {
+                int c = 0;
+                for (Data * p = map.head(); p != map.dirty(); p = map.forward(p)) ++c;
+                VERIFY(c == length);
+            });
+        }
+        r.eraseKeyMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i)
+            {
+                Data * p = map.erase(buildArr[i]->key);
+                VERIFY(p == buildArr[i]);
+            }
+        });
+        if constexpr (IsSkipList)
+        {
+            RestoreSkipListLevels(allNodes, length);
+        }
+        r.insertMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) map.insert(buildArr[i]);
+        });
+        r.removePtrMs = MeasureMs([&]() {
+            for (int i = 0; i < length; ++i) map.remove(buildArr[i]);
+        });
+        best.mergeMin(r);
+    }
+    return best;
 }
 
 void RunOrderedScenarioSuite(char const * tag, Data * buildArr[], Data * queryArr[], Data * allNodes[], int length)
@@ -3231,38 +3463,25 @@ void RunOrderedScenarioSuite(char const * tag, Data * buildArr[], Data * queryAr
         return label;
     };
 
-    PrintAssociativeRow(ProfileBPlusTree                                   (makeLabel("BPlusTree"),           buildArr, queryArr, length));
-    PrintAssociativeRow(ProfileRadixTree                                   (makeLabel("RadixTree"),           buildArr, queryArr, length));
-    PrintAssociativeRow(ProfileOrderedContainer<RedBlackTree<Data>>        (makeLabel("RedBlackTree"),        buildArr, queryArr, length));
-    PrintAssociativeRow(ProfileOrderedContainer<RedBlackTree1<Data>>       (makeLabel("RedBlackTree1"),       buildArr, queryArr, length));
-    PrintAssociativeRow(ProfileOrderedContainer<AVLTree<Data>>             (makeLabel("AVLTree"),             buildArr, queryArr, length));
-    PrintAssociativeRow(ProfileOrderedContainer<AVLTree1<Data>>            (makeLabel("AVLTree1"),            buildArr, queryArr, length));
-    PrintAssociativeRow(ProfileOrderedContainer<SizeBalancedTree<Data>>    (makeLabel("SizeBalancedTree"),    buildArr, queryArr, length));
-    PrintAssociativeRow(ProfileOrderedContainer<SizeBalancedTree1<Data>>   (makeLabel("SizeBalancedTree1"),   buildArr, queryArr, length));
-    PrintAssociativeRow(ProfileOrderedContainer<WeightBalancedTree<Data>>  (makeLabel("WeightBalancedTree"),  buildArr, queryArr, length));
-    PrintAssociativeRow(ProfileOrderedContainer<WeightBalancedTree1<Data>> (makeLabel("WeightBalancedTree1"), buildArr, queryArr, length));
-    PrintAssociativeRow(ProfileOrderedContainer<ScapeGoatTree<Data>>       (makeLabel("ScapeGoatTree"),       buildArr, queryArr, length));
-    PrintAssociativeRow(ProfileOrderedContainer<SplayTree<Data>, false>    (makeLabel("SplayTree"),           buildArr, queryArr, length));
-    RestoreSkipListLevels(allNodes, length);
-    PrintAssociativeRow(ProfileOrderedContainer<SpanSkipList<Data>>        (makeLabel("SpanSkipList"),        buildArr, queryArr, length));
-    RestoreSkipListLevels(allNodes, length);
-    PrintAssociativeRow(ProfileOrderedContainer<SingleSkipList<Data>>      (makeLabel("SingleSkipList"),      buildArr, queryArr, length));
+    PrintAssociativeRow(ProfileBPlusTree                                                 (makeLabel("BPlusTree"),           buildArr, queryArr, length));
+    PrintAssociativeRow(ProfileRadixTree                                                 (makeLabel("RadixTree"),           buildArr, queryArr, length));
+    PrintAssociativeRow(ProfileOrderedContainer<RedBlackTree<Data>>                      (makeLabel("RedBlackTree"),        buildArr, queryArr, allNodes, length));
+    PrintAssociativeRow(ProfileOrderedContainer<RedBlackTree1<Data>>                     (makeLabel("RedBlackTree1"),       buildArr, queryArr, allNodes, length));
+    PrintAssociativeRow(ProfileOrderedContainer<AVLTree<Data>>                           (makeLabel("AVLTree"),             buildArr, queryArr, allNodes, length));
+    PrintAssociativeRow(ProfileOrderedContainer<AVLTree1<Data>>                          (makeLabel("AVLTree1"),            buildArr, queryArr, allNodes, length));
+    PrintAssociativeRow(ProfileOrderedContainer<SizeBalancedTree<Data>>                  (makeLabel("SizeBalancedTree"),    buildArr, queryArr, allNodes, length));
+    PrintAssociativeRow(ProfileOrderedContainer<SizeBalancedTree1<Data>>                 (makeLabel("SizeBalancedTree1"),   buildArr, queryArr, allNodes, length));
+    PrintAssociativeRow(ProfileOrderedContainer<WeightBalancedTree<Data>>                (makeLabel("WeightBalancedTree"),  buildArr, queryArr, allNodes, length));
+    PrintAssociativeRow(ProfileOrderedContainer<WeightBalancedTree1<Data>>               (makeLabel("WeightBalancedTree1"), buildArr, queryArr, allNodes, length));
+    PrintAssociativeRow(ProfileOrderedContainer<ScapeGoatTree<Data>>                     (makeLabel("ScapeGoatTree"),       buildArr, queryArr, allNodes, length));
+    PrintAssociativeRow(ProfileOrderedContainer<SplayTree<Data>, false>                  (makeLabel("SplayTree"),           buildArr, queryArr, allNodes, length));
+    PrintAssociativeRow(ProfileOrderedContainer<SpanSkipList<Data>, true, true>          (makeLabel("SpanSkipList"),        buildArr, queryArr, allNodes, length));
+    PrintAssociativeRow(ProfileOrderedContainer<SingleSkipList<Data>, true, true>        (makeLabel("SingleSkipList"),      buildArr, queryArr, allNodes, length));
 }
 
 // ============================================================================
 // TABLE 3: SizeBalancedTree (alpha = 2) vs. WeightBalancedTree (alpha = 3)
-// 理论最坏复杂度构造器：
-//   1. [Sec 4.4.3] 单次 maintain(P) 触发 Theta(log N) 级联双旋链 (D -> D -> ... -> D -> S)
-//   2. [Sec 4.4.4] 单次 Insert / Erase 沿回溯路径依次引爆 Theta(log^2 N) 全局旋转风暴
-//   3. [Sec 4.5.2] 定理 4.3 零滞回悬崖 O(1) 步乒乓振荡攻击 (证伪 alpha=2 均摊 O(1))
-// ============================================================================
-
-// ============================================================================
-// TABLE 3: SizeBalancedTree (alpha = 2) vs. WeightBalancedTree (alpha = 3)
-// 理论最坏复杂度构造器：
-//   1. [Sec 4.4.3] 单次 maintain(P) 触发 Theta(log N) 级联双旋链 (D -> D -> ... -> D -> S)
-//   2. [Sec 4.4.4] 单次 Insert / Erase 沿回溯路径依次引爆 Theta(log^2 N) 全局旋转风暴
-//   3. [Sec 4.5.2] 定理 4.3 零滞回悬崖 O(1) 步乒乓振荡攻击 (证伪 alpha=2 均摊 O(1))
+// 理论最坏复杂度构造器
 // ============================================================================
 
 struct TreeRotationStats
@@ -3289,9 +3508,6 @@ struct TreeRotationStats
     }
 };
 
-// 完全自包含、带精确旋转计数探针且兼容 SBTChecker / WBTChecker 的平衡树探针容器
-// IsWBT == false: SizeBalancedTree   (alpha = 2, 含向下子递归 maintain)
-// IsWBT == true : WeightBalancedTree (alpha = 3, gamma = 2, 零子递归 maintain)
 template <bool IsWBT>
 struct InstrumentedBalanceTree
 {
@@ -3372,7 +3588,6 @@ struct InstrumentedBalanceTree
         ++stats.maintainCalls;
         if constexpr (!IsWBT)
         {
-            // SizeBalancedTree (alpha = 2)
             if (pNode->m_stTreeSize > 3 * pNode->m_pRight->m_stTreeSize + 2)
             {
                 if (pNode->m_pLeft->m_pLeft->m_stTreeSize > pNode->m_pRight->m_stTreeSize + pNode->m_pLeft->m_pRight->m_pRight->m_stTreeSize)
@@ -3424,12 +3639,11 @@ struct InstrumentedBalanceTree
         }
         else
         {
-            // WeightBalancedTree (alpha = 3, gamma = 2): 与 WeightBalancedTree.h 及工业界 WB(3,2) 100% 恒等
             if (pNode->m_stTreeSize > 4 * pNode->m_pRight->m_stTreeSize + 3)
             {
                 Data * pLeft = pNode->m_pLeft;
                 size_t s1 = pLeft->m_pLeft->m_stTreeSize;
-                if (pLeft->m_stTreeSize <= 3 * s1 + 1) // 等价于 S(LR) <= 2 * S(LL) (即 w(LR) < 2 * w(LL))
+                if (pLeft->m_stTreeSize <= 3 * s1 + 1)
                 {
                     ++stats.singleRotations;
                     doRightRotate(pNode);
@@ -3444,7 +3658,7 @@ struct InstrumentedBalanceTree
             {
                 Data * pRight = pNode->m_pRight;
                 size_t s1 = pRight->m_pRight->m_stTreeSize;
-                if (pRight->m_stTreeSize <= 3 * s1 + 1) // 等价于 S(RL) <= 2 * S(RR) (即 w(RL) < 2 * w(RR))
+                if (pRight->m_stTreeSize <= 3 * s1 + 1)
                 {
                     ++stats.singleRotations;
                     doLeftRotate(pNode);
@@ -3572,7 +3786,6 @@ struct InstrumentedBalanceTree
 using InstrumentedSBT = InstrumentedBalanceTree<false>;
 using InstrumentedWBT = InstrumentedBalanceTree<true>;
 
-// 辅助构建函数：构建完美平衡子树（任意规模 sz >= 0，绝对同时满足 alpha=2 与 alpha=3 平衡条件）
 Data * BuildBalancedSubtree(Data * sortedNodes[], int lo, int hi, Data * pNull) noexcept
 {
     if (lo > hi)
@@ -3587,7 +3800,6 @@ Data * BuildBalancedSubtree(Data * sortedNodes[], int lo, int hi, Data * pNull) 
     return pRoot;
 }
 
-// 递归构建 4.4.3 节“第一类自相似级联双旋链”的左子树 L (规模为 x_level)
 Data * BuildCascadingLeftSubtree(
     int level,
     int const xArr[],
@@ -3600,7 +3812,6 @@ Data * BuildCascadingLeftSubtree(
     VERIFY(hi - lo + 1 == xArr[level]);
     if (level == 1)
     {
-        // x_1 = 4: 取 LL = 2, root = 1, LR = 1 (满足单旋终止条件 LL=2 > R=1)
         int rootIdx = lo + 2;
         Data * pL = sortedNodes[rootIdx];
         pL->m_pLeft = BuildBalancedSubtree(sortedNodes, lo, rootIdx - 1, pNull);
@@ -3629,7 +3840,6 @@ Data * BuildCascadingLeftSubtree(
     return pL;
 }
 
-// 将整棵手工装配好的树按中序遍历重新链接双向链表 (m_pPrev / m_pNext)
 void RelinkInOrderListRecur(Data * pNode, Data * pNull, Data *& pPrev) noexcept
 {
     if (pNode == pNull) return;
@@ -3670,27 +3880,13 @@ struct NodeTopologySnapshot
     size_t stSize;
 };
 
-void CaptureCascadeSkeleton(Data * pNode, Data * pNull, int depthLimit,
-                            NodeTopologySnapshot snaps[], int & snapCount) noexcept
-{
-    if (pNode == pNull || depthLimit <= 0) return;
-    snaps[snapCount++] = NodeTopologySnapshot{
-        pNode, pNode->m_pLeft, pNode->m_pRight, pNode->m_pPrev, pNode->m_pNext, pNode->m_stTreeSize
-    };
-    CaptureCascadeSkeleton(pNode->m_pLeft,  pNull, depthLimit - 1, snaps, snapCount);
-    CaptureCascadeSkeleton(pNode->m_pRight, pNull, depthLimit - 1, snaps, snapCount);
-}
-
 void RunSBTvsWBTTheoreticalWorstCaseBenchmark(Data * sortedPool[], int poolSize)
 {
     printf("\n====================================================================================================================\n");
     printf(" TABLE 3: SizeBalancedTree (alpha=2) vs. WeightBalancedTree (alpha=3) Theoretical Worst-Case & Hysteresis Proof\n");
     printf("====================================================================================================================\n");
 
-    // 预计算 4.4.3 节第一类自相似级联双旋链递推序列（每一层静态节点左右比例均为 ~1:1.45，同时满足 alpha=2 与 alpha=3 平衡！）：
-    // k = 1: y_1 = 1, x_1 = 4 (内部 LL=2, LR=1)
-    // k >= 2: szLRR = 2 * y_{k-1} + (y_{k-1} & 1),  x_k = x_{k-1} + y_{k-1} + szLRR + 2,  y_k = (x_k - 2) / 2
-    constexpr int MAX_CASCADE_DEPTH = 14; // Depth 14 时总规模 N = 854,527 <= 1,000,000
+    constexpr int MAX_CASCADE_DEPTH = 14;
     int xArr[MAX_CASCADE_DEPTH + 1]{};
     int yArr[MAX_CASCADE_DEPTH + 1]{};
     yArr[1] = 1;
@@ -3702,11 +3898,6 @@ void RunSBTvsWBTTheoreticalWorstCaseBenchmark(Data * sortedPool[], int poolSize)
         yArr[k] = (xArr[k] - 2) / 2;
     }
 
-    // ---------------------------------------------------------------------------------------------------------
-    // [Part A] 4.4.3 节验证：单次 删除 在单个祖先处触发深度达 Theta(log N) = 14 层的纯双旋级联链
-    // 构造旋转前 100% 合法平衡的树：S(L) = x_k (内部预埋 k 层级联链), S(R) = y_k + 1 (故 S(L) = 2*S(R) <= 2*S(R)+1)
-    // 然后仅从右子树 R 中删除 1 个节点，使 S(R) 从 y_k + 1 变为 y_k，瞬间在根节点引爆 k 层级联旋转！
-    // ---------------------------------------------------------------------------------------------------------
     printf(" [A] Sec 4.4.3: Single-Node maintain(root) Self-Similar Cascading Double-Rotation Chain (D -> D -> ... -> S)\n");
     printf("--------------------------------------------------------------------------------------------------------------------\n");
     printf(" %-8s | %-12s | %-28s | %-28s | %-24s\n",
@@ -3716,7 +3907,7 @@ void RunSBTvsWBTTheoreticalWorstCaseBenchmark(Data * sortedPool[], int poolSize)
     for (int k = 2; k <= MAX_CASCADE_DEPTH; ++k)
     {
         int szL = xArr[k];
-        int szR = yArr[k] + 1; // 删除前满足 S(L) = 2*y_k + 2 = 2*(szR - 1) + 2 = 2*szR <= 2*szR + 1 (100% 平衡!)
+        int szR = yArr[k] + 1;
         int totalN = szL + szR + 1;
         VERIFY(totalN <= poolSize);
 
@@ -3729,20 +3920,16 @@ void RunSBTvsWBTTheoreticalWorstCaseBenchmark(Data * sortedPool[], int poolSize)
             pRoot->m_stTreeSize = static_cast<size_t>(totalN);
             FinalizeCustomTreeList(tree, pRoot);
 
-            // 验证删除前整棵树 100% 满足各自严格的平衡不变量！
             checker.Validate(tree);
 
-            // 仅删除右子树最右侧的 1 个叶子节点，使 S(R) 从 y_k + 1 减小为 y_k
             tree.stats.reset();
             int targetKey = sortedPool[totalN - 1]->key;
             Data * pErased = tree.trackedEraseRec(tree.rootRef(), targetKey);
             VERIFY(pErased == sortedPool[totalN - 1]);
 
-            // 验证级联修复后整棵树 100% 恢复平衡不变量！
             checker.Validate(tree);
             if (isSBT)
             {
-                // 第 1 ~ k-1 层全部触发双旋 (k-1 次双旋)，第 k 层 (4,1) 触发 1 次单旋，共 k 次旋转算子！
                 VERIFY(tree.stats.doubleRotations == static_cast<size_t>(k - 1));
                 VERIFY(tree.stats.singleRotations == 1);
             }
@@ -3765,9 +3952,6 @@ void RunSBTvsWBTTheoreticalWorstCaseBenchmark(Data * sortedPool[], int poolSize)
                k, totalN, sbtBuf, wbtBuf, sbt.stats.maintainCalls);
     }
 
-    // ---------------------------------------------------------------------------------------------------------
-    // [Part B] 4.4.4 节验证：单次 Erase 沿右脊柱回溯路径依次引爆 K 个祖先的 Theta(log^2 N) 全局旋转风暴
-    // ---------------------------------------------------------------------------------------------------------
     printf("--------------------------------------------------------------------------------------------------------------------\n");
     printf(" [B] Sec 4.4.4: Single-Operation O(log^2 N) Global Rotation Storm (Multi-Ancestor Disjoint Cascade Along Path)\n");
     printf("--------------------------------------------------------------------------------------------------------------------\n");
@@ -3846,9 +4030,6 @@ void RunSBTvsWBTTheoreticalWorstCaseBenchmark(Data * sortedPool[], int poolSize)
         VERIFY(sbt.stats.totalOperatorRotations() == 49 && sbt.stats.totalPrimitiveRotations() == 91);
     }
 
-    // ---------------------------------------------------------------------------------------------------------
-    // [Part C] 4.5.2 节（定理 4.3）验证：零滞回悬崖 O(1) 步正反乒乓振荡攻击 (Zero-Hysteresis Ping-Pong Oscillation)
-    // ---------------------------------------------------------------------------------------------------------
     printf("--------------------------------------------------------------------------------------------------------------------\n");
     printf(" [C] Sec 4.5.2 (Theorem 4.3): Zero-Hysteresis Ping-Pong Oscillation Attack (100,000 Rounds, 200,000 Alternating Rots)\n");
     printf("--------------------------------------------------------------------------------------------------------------------\n");
@@ -3856,7 +4037,7 @@ void RunSBTvsWBTTheoreticalWorstCaseBenchmark(Data * sortedPool[], int poolSize)
         constexpr int PINGPONG_ROUNDS = 100000;
         constexpr int CORE_N = 14;
         Data * coreNodes[CORE_N];
-        Data * pCoreProbe = sortedPool[7]; // 位于 LRL 区间的游离探针
+        Data * pCoreProbe = sortedPool[7];
         int cIdx = 0;
         for (int i = 0; i < CORE_N + 1; ++i)
         {
@@ -3885,81 +4066,78 @@ void RunSBTvsWBTTheoreticalWorstCaseBenchmark(Data * sortedPool[], int poolSize)
         Data * pLVictim2 = coreNodes[4];
 
         InstrumentedSBT sbt;
-        setupCorePingPong(sbt, SBTChecker{});
-        sbt.stats.reset();
+        double sbtBestMs = 0.0;
+        for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
+        {
+            setupCorePingPong(sbt, SBTChecker{});
+            sbt.stats.reset();
+            double sampleMs = MeasureMs([&]() {
+                for (int r = 0; r < PINGPONG_ROUNDS; ++r)
+                {
+                    sbt.trackedInsertRec(sbt.rootRef(), pCoreProbe, false, sbt.dirty());
+                    VERIFY(sbt.trackedEraseRec(sbt.rootRef(), pRVictim->key) == pRVictim);
 
-        double sbtMs = MeasureMs([&]() {
-            for (int r = 0; r < PINGPONG_ROUNDS; ++r)
-            {
-                sbt.trackedInsertRec(sbt.rootRef(), pCoreProbe, false, sbt.dirty());
-                VERIFY(sbt.trackedEraseRec(sbt.rootRef(), pRVictim->key) == pRVictim);
-
-                VERIFY(sbt.trackedEraseRec(sbt.rootRef(), pLVictim1->key) == pLVictim1);
-                VERIFY(sbt.trackedEraseRec(sbt.rootRef(), pLVictim2->key) == pLVictim2);
-                sbt.trackedInsertRec(sbt.rootRef(), pLVictim2, false, sbt.dirty());
-                sbt.trackedInsertRec(sbt.rootRef(), pLVictim1, false, sbt.dirty());
-                sbt.trackedInsertRec(sbt.rootRef(), pRVictim, false, sbt.dirty());
-                VERIFY(sbt.trackedEraseRec(sbt.rootRef(), pCoreProbe->key) == pCoreProbe);
-            }
-        });
+                    VERIFY(sbt.trackedEraseRec(sbt.rootRef(), pLVictim1->key) == pLVictim1);
+                    VERIFY(sbt.trackedEraseRec(sbt.rootRef(), pLVictim2->key) == pLVictim2);
+                    sbt.trackedInsertRec(sbt.rootRef(), pLVictim2, false, sbt.dirty());
+                    sbt.trackedInsertRec(sbt.rootRef(), pLVictim1, false, sbt.dirty());
+                    sbt.trackedInsertRec(sbt.rootRef(), pRVictim, false, sbt.dirty());
+                    VERIFY(sbt.trackedEraseRec(sbt.rootRef(), pCoreProbe->key) == pCoreProbe);
+                }
+            });
+            KeepMinSample(sbtBestMs, sampleMs);
+        }
         SBTChecker::Validate(sbt);
 
         InstrumentedWBT wbt;
-        setupCorePingPong(wbt, WBTChecker{});
-        wbt.stats.reset();
+        double wbtBestMs = 0.0;
+        for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
+        {
+            setupCorePingPong(wbt, WBTChecker{});
+            wbt.stats.reset();
+            double sampleMs = MeasureMs([&]() {
+                for (int r = 0; r < PINGPONG_ROUNDS; ++r)
+                {
+                    wbt.trackedInsertRec(wbt.rootRef(), pCoreProbe, false, wbt.dirty());
+                    VERIFY(wbt.trackedEraseRec(wbt.rootRef(), pRVictim->key) == pRVictim);
 
-        double wbtMs = MeasureMs([&]() {
-            for (int r = 0; r < PINGPONG_ROUNDS; ++r)
-            {
-                wbt.trackedInsertRec(wbt.rootRef(), pCoreProbe, false, wbt.dirty());
-                VERIFY(wbt.trackedEraseRec(wbt.rootRef(), pRVictim->key) == pRVictim);
-
-                VERIFY(wbt.trackedEraseRec(wbt.rootRef(), pLVictim1->key) == pLVictim1);
-                VERIFY(wbt.trackedEraseRec(wbt.rootRef(), pLVictim2->key) == pLVictim2);
-                wbt.trackedInsertRec(wbt.rootRef(), pLVictim2, false, wbt.dirty());
-                wbt.trackedInsertRec(wbt.rootRef(), pLVictim1, false, wbt.dirty());
-                wbt.trackedInsertRec(wbt.rootRef(), pRVictim, false, wbt.dirty());
-                VERIFY(wbt.trackedEraseRec(wbt.rootRef(), pCoreProbe->key) == pCoreProbe);
-            }
-        });
+                    VERIFY(wbt.trackedEraseRec(wbt.rootRef(), pLVictim1->key) == pLVictim1);
+                    VERIFY(wbt.trackedEraseRec(wbt.rootRef(), pLVictim2->key) == pLVictim2);
+                    wbt.trackedInsertRec(wbt.rootRef(), pLVictim2, false, wbt.dirty());
+                    wbt.trackedInsertRec(wbt.rootRef(), pLVictim1, false, wbt.dirty());
+                    wbt.trackedInsertRec(wbt.rootRef(), pRVictim, false, wbt.dirty());
+                    VERIFY(wbt.trackedEraseRec(wbt.rootRef(), pCoreProbe->key) == pCoreProbe);
+                }
+            });
+            KeepMinSample(wbtBestMs, sampleMs);
+        }
         WBTChecker::Validate(wbt);
 
         printf("   Theorem 4.3 Zero-Hysteresis Core (N = %d), Ping-Pong Rounds = %d (800,000 operations):\n", CORE_N, PINGPONG_ROUNDS);
         printf("   -> SizeBalancedTree   (alpha=2) : %7zu alternating rotations! (%7zu maintain calls) | Time = %8.2f ms\n",
-               sbt.stats.totalOperatorRotations(), sbt.stats.maintainCalls, sbtMs);
+               sbt.stats.totalOperatorRotations(), sbt.stats.maintainCalls, sbtBestMs);
         printf("   -> WeightBalancedTree (alpha=3) : %7zu alternating rotations! (%7zu maintain calls) | Time = %8.2f ms (100%% Immune!)\n",
-               wbt.stats.totalOperatorRotations(), wbt.stats.maintainCalls, wbtMs);
+               wbt.stats.totalOperatorRotations(), wbt.stats.maintainCalls, wbtBestMs);
         VERIFY(sbt.stats.totalOperatorRotations() >= static_cast<size_t>(PINGPONG_ROUNDS * 2));
         VERIFY(wbt.stats.totalOperatorRotations() == 0);
     }
 
-    // ---------------------------------------------------------------------------------------------------------
-    // [Part D] 4.4.3 + 4.5.2 终极组合验证：大规模级联临界树 (N = 854,527, k = 14) 上的 100,000 次反复临界引爆对比
-    // 原理：
-    //   在规模 N = 854,527 (14 层级联临界态) 的平衡树上，右子树最右端叶节点处于“零滞回级联引爆点”。
-    //   我们仅捕获被级联旋转波及的顶层骨架节点（约 45 个节点）与被删叶节点的原始指针快照，
-    //   连续执行 100,000 次“删除最右端 1 个叶节点（触发 maintain） + O(1) 骨架指针还原”：
-    //   - SizeBalancedTree   (alpha=2) 每一次删除都引爆 14 层级联旋转（共 1,400,000 次旋转算子 / 2,700,000 次单旋 / 4,700,000 次 maintain）！
-    //   - WeightBalancedTree (alpha=3) 面对完全相同的 100,000 次临界叶节点删除，全程 0 次旋转，耗时大幅领先！
-    // ---------------------------------------------------------------------------------------------------------
     printf("--------------------------------------------------------------------------------------------------------------------\n");
     printf(" [D] Sec 4.4.3 + 4.5.2 Combined: Deep-Cascade Critical Thrashing (N = 854,527, 100,000 Critical-Edge Erases)\n");
     printf("--------------------------------------------------------------------------------------------------------------------\n");
     {
         constexpr int THRASH_ROUNDS = 100000;
-        int const k = MAX_CASCADE_DEPTH; // k = 14
+        int const k = MAX_CASCADE_DEPTH;
         int const szL = xArr[k];
         int const szR = yArr[k] + 1;
-        int const totalN = szL + szR + 1;     // N = 854,527
+        int const totalN = szL + szR + 1;
         int const targetKey = sortedPool[totalN - 1]->key;
 
-        // 仅需递归记录左脊柱上的 k 层级联骨架节点 (L, LL, LR) 以及右子树到最右叶节点的路径节点（共 < 128 个节点）
         NodeTopologySnapshot snaps[256];
         int snapCount = 0;
 
         auto captureCriticalPath = [&](Data * pRoot, Data * pNull) {
             snapCount = 0;
-            // 1. 记录根节点与左子树级联骨架 (k = 14 层，每层记录 L_i 和 LR_i)
             snaps[snapCount++] = NodeTopologySnapshot{
                 pRoot, pRoot->m_pLeft, pRoot->m_pRight, pRoot->m_pPrev, pRoot->m_pNext, pRoot->m_stTreeSize
             };
@@ -3978,7 +4156,6 @@ void RunSBTvsWBTTheoreticalWorstCaseBenchmark(Data * sortedPool[], int poolSize)
                 }
                 pCurL = pCurL->m_pLeft;
             }
-            // 2. 记录右子树一直到最右侧叶节点 targetKey 的整条右脊柱及前驱节点（用于恢复链表与 size）
             Data * pCurR = pRoot->m_pRight;
             while (pCurR != pNull)
             {
@@ -4024,16 +4201,20 @@ void RunSBTvsWBTTheoreticalWorstCaseBenchmark(Data * sortedPool[], int poolSize)
             checker.Validate(tree);
 
             captureCriticalPath(pRoot, pNull);
-            tree.stats.reset();
-
-            outMs = MeasureMs([&]() {
-                for (int r = 0; r < THRASH_ROUNDS; ++r)
-                {
-                    Data * pErased = tree.trackedEraseRec(tree.rootRef(), targetKey);
-                    VERIFY(pErased == sortedPool[totalN - 1]);
-                    restoreCriticalPath(tree, pRoot);
-                }
-            });
+            outMs = 0.0;
+            for (int round = 0; round < BENCH_REPEAT_ROUNDS; ++round)
+            {
+                tree.stats.reset();
+                double sampleMs = MeasureMs([&]() {
+                    for (int r = 0; r < THRASH_ROUNDS; ++r)
+                    {
+                        Data * pErased = tree.trackedEraseRec(tree.rootRef(), targetKey);
+                        VERIFY(pErased == sortedPool[totalN - 1]);
+                        restoreCriticalPath(tree, pRoot);
+                    }
+                });
+                KeepMinSample(outMs, sampleMs);
+            }
             checker.Validate(tree);
         };
 
@@ -4058,6 +4239,9 @@ void RunSBTvsWBTTheoreticalWorstCaseBenchmark(Data * sortedPool[], int poolSize)
 
 int main()
 {
+    // 0. 消除机器抖动初始化：绑核、锁页、睿频预热、分配器热身
+    AntiJitterEnvironment::StabilizeSystem();
+
     MT19937_32 rng(20250302UL);
 
     printf("====================================================================================================================\n");
@@ -4100,7 +4284,7 @@ int main()
         BenchmarkDatasets millionDs{};
         AllocateDatasets(rng, MILLION_DATA_SIZE, millionDs);
 
-        // 1. TABLE 1: 百万级 链表 / 栈 / 队列 / 无锁结构 vs 堆 (BinaryHeap<2/4> & PairingHeap 2-Ptr/3-Ptr) 横向对比表
+        // 1. TABLE 1: 百万级 链表 / 栈 / 队列 / 无锁结构 vs 堆 横向对比表
         using BinaryHeap2NoIdx = BinaryHeap<Data *, Data, 2, nullptr>;
         using BinaryHeap4NoIdx = BinaryHeap<Data *, Data, 4, nullptr>;
         using BinaryHeap2WithIdx = BinaryHeap<Data *, Data, 2, &Data::m_stHeapIndex>;
@@ -4125,7 +4309,7 @@ int main()
         PrintLinearOrHeapRow(ProfileHeap<PairingHeap3Ptr>         ("PairingHeap    [3-Pointer]", millionDs.randomOrder, MILLION_DATA_SIZE));
         printf("===========================================================================================================\n");
 
-        // 2. TABLE 2: 百万级 哈希表 (三档冲突) vs 平衡树与跳表 (5大特化数据集: Rand / Seq / ZigZag / BitRev / ZipfHot) 横向对比大表
+        // 2. TABLE 2: 百万级 哈希表 (三档冲突) vs 平衡树与跳表 (5大特化数据集) 横向对比大表
         PrintAssociativeHeader("TABLE 2: Million-Scale Hash Tables (3 Tiers) vs. Trees & SkipLists (5 Specialized Datasets)", MILLION_DATA_SIZE);
 
         // [A] 哈希表 —— 档位 1：基本不冲突 (1 Key / Hash)
