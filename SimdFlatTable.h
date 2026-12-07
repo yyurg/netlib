@@ -51,6 +51,93 @@ class SimdFlatTable
     static constexpr int8_t EMPTY   = -128; // 0b10000000 (0x80)
     static constexpr int8_t DELETED = -2;   // 0b11111110 (0xFE)
 
+    struct OverflowMeta
+    {
+#ifdef FLAT_COMPACT_OVERFLOW
+        uint8_t m_u8Data;
+
+        static FLAT_ALWAYS_INLINE uint8_t Bit(hash_code_t hash) noexcept
+        {
+            return static_cast<uint8_t>(0x10U << ((static_cast<size_t>(hash) >> 24) & 3U));
+        }
+
+        FLAT_ALWAYS_INLINE bool hasOverflow(hash_code_t hash) const noexcept
+        {
+#if defined(__GNUC__) || defined(__clang__)
+            hash_code_t h = hash;
+            __asm__("" : "+r"(h));
+            return (m_u8Data & Bit(h)) != 0;
+#else
+            return (m_u8Data & Bit(hash)) != 0;
+#endif
+        }
+
+        FLAT_ALWAYS_INLINE void incOverflowBit(uint8_t bit) noexcept
+        {
+            uint8_t const d = m_u8Data;
+            m_u8Data = static_cast<uint8_t>((d | bit) + ((d & 0x0FU) < 0x0FU));
+        }
+
+        FLAT_ALWAYS_INLINE void incOverflow(hash_code_t hash) noexcept
+        {
+            incOverflowBit(Bit(hash));
+        }
+
+        FLAT_ALWAYS_INLINE void decOverflow() noexcept
+        {
+            uint8_t const d = m_u8Data;
+            uint8_t const c = d & 0x0FU;
+            if (c > 0U && c < 0x0FU) [[likely]]
+            {
+                m_u8Data = (c == 1U) ? 0U : static_cast<uint8_t>(d - 1U);
+            }
+        }
+#else
+        uint8_t m_u8Mask;
+        uint8_t m_u8Count;
+
+        static FLAT_ALWAYS_INLINE uint8_t Bit(hash_code_t hash) noexcept
+        {
+            return static_cast<uint8_t>(1U << ((static_cast<size_t>(hash) >> 24) & 7U));
+        }
+
+        FLAT_ALWAYS_INLINE bool hasOverflow(hash_code_t hash) const noexcept
+        {
+#if defined(__GNUC__) || defined(__clang__)
+            hash_code_t h = hash;
+            __asm__("" : "+r"(h));
+            return (m_u8Mask & Bit(h)) != 0;
+#else
+            return (m_u8Mask & Bit(hash)) != 0;
+#endif
+        }
+
+        FLAT_ALWAYS_INLINE void incOverflowBit(uint8_t bit) noexcept
+        {
+            m_u8Mask |= bit;
+            m_u8Count = static_cast<uint8_t>(m_u8Count + (m_u8Count < 0xFFU));
+        }
+
+        FLAT_ALWAYS_INLINE void incOverflow(hash_code_t hash) noexcept
+        {
+            incOverflowBit(Bit(hash));
+        }
+
+        FLAT_ALWAYS_INLINE void decOverflow() noexcept
+        {
+            uint8_t const c = m_u8Count;
+            if (c > 0U && c < 0xFFU) [[likely]]
+            {
+                m_u8Count = static_cast<uint8_t>(c - 1U);
+                if (c == 1U)
+                {
+                    m_u8Mask = 0U;
+                }
+            }
+        }
+#endif
+    };
+
     static FLAT_ALWAYS_INLINE size_t ctz32(uint32_t m) noexcept
     {
 #if defined(_MSC_VER)
@@ -239,7 +326,7 @@ class SimdFlatTable
         EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY,
 #endif
     };
-    static constexpr uint8_t s_u8EmptyOverflow = 0;
+    static constexpr OverflowMeta s_oEmptyOverflow = {};
 
     static FLAT_ALWAYS_INLINE size_t H1(hash_code_t hash) noexcept
     {
@@ -259,13 +346,6 @@ class SimdFlatTable
 #else 
         return static_cast<int8_t>(hash & 0x7F);
 #endif
-    }
-
-    static FLAT_ALWAYS_INLINE uint8_t OverflowMask(hash_code_t hash) noexcept
-    {
-        using uhash_t = std::make_unsigned_t<hash_code_t>;
-        uhash_t const h = static_cast<uhash_t>(hash);
-        return static_cast<uint8_t>(1U << (((h >> 27) ^ (h >> 4) ^ h) & 7U));
     }
 
     static constexpr ssize_t CapacityToGrowth(size_t stCapacity) noexcept
@@ -441,7 +521,7 @@ public:
             destroySlots();
             size_t const stCapacity = m_stMask + 1;
             ::memset(m_ai8Ctrl, EMPTY, stCapacity);
-            ::memset(m_pOverflow, 0, stCapacity >> WIDTH_SHIFT);
+            ::memset(m_pOverflow, 0, (stCapacity >> WIDTH_SHIFT) * sizeof(OverflowMeta));
             m_stGrowthLeft = CapacityToGrowth(stCapacity);
         }
     }
@@ -459,9 +539,8 @@ public:
 
         hash_code_t const hash = N::Hash(static_cast<typename std::remove_reference<Args>::type const &>(args)...);
         int8_t const h2 = H2(hash);
-        uint8_t const ovfBit = OverflowMask(hash);
         AlignedProbeSequence probe(H1(hash), m_stMask);
-        size_t const i = findEmptyAndMarkOverflow(probe, ovfBit);
+        size_t const i = findEmptyAndIncOverflow(probe, OverflowMeta::Bit(hash));
         return insertInternal(i, h2, std::forward<Args>(args)...);
     }
 
@@ -470,8 +549,9 @@ public:
     {
         hash_code_t const hash = N::Hash(static_cast<typename std::remove_reference<Args>::type const &>(args)...);
         int8_t const h2 = H2(hash);
-        uint8_t const ovfBit = OverflowMask(hash);
-        AlignedProbeSequence probe(H1(hash), m_stMask);
+        size_t const h1 = H1(hash);
+        AlignedProbeSequence probe(h1, m_stMask);
+        size_t const homeG = probe.offset();
         size_t i = size_t(-1);
         size_t g;
         do
@@ -504,7 +584,7 @@ public:
                 }
             }
 
-            if ((m_pOverflow[g >> WIDTH_SHIFT] & ovfBit) == 0) [[likely]]
+            if (!m_pOverflow[g >> WIDTH_SHIFT].hasOverflow(hash)) [[likely]]
             {
                 break;
             }
@@ -513,12 +593,13 @@ public:
         }
         while (probe.step() <= m_stMask);
 
+        uint8_t const ovfBit = OverflowMeta::Bit(hash);
         if (m_stGrowthLeft <= 0) [[unlikely]]
         {
             if (rehashSlow()) [[likely]]
             {
-                AlignedProbeSequence newProbe(H1(hash), m_stMask);
-                i = findEmptyAndMarkOverflow(newProbe, ovfBit);
+                AlignedProbeSequence newProbe(h1, m_stMask);
+                i = findEmptyAndIncOverflow(newProbe, ovfBit);
             }
             else if (m_aSlots == nullptr || m_stSize > m_stMask) [[unlikely]]
             {
@@ -528,13 +609,30 @@ public:
             {
                 goto label_continue_find_empty;
             }
+            else
+            {
+                goto label_mark_found_path;
+            }
         }
         else if (i == size_t(-1)) [[unlikely]]
         {
 label_continue_find_empty:
-            m_pOverflow[g >> WIDTH_SHIFT] |= ovfBit;
+            if (probe.step() != 0) [[unlikely]]
+            {
+                incOverflowAlongPath(h1, homeG, g, ovfBit);
+            }
+            m_pOverflow[g >> WIDTH_SHIFT].incOverflowBit(ovfBit);
             probe.next();
-            i = findEmptyAndMarkOverflow(probe, ovfBit);
+            i = findEmptyAndIncOverflow(probe, ovfBit);
+        }
+        else
+        {
+label_mark_found_path:
+            size_t const targetG = i & ~(WIDTH - 1);
+            if (homeG != targetG) [[unlikely]]
+            {
+                incOverflowAlongPath(h1, homeG, targetG, ovfBit);
+            }
         }
 
         return insertInternal(i, h2, std::forward<Args>(args)...);
@@ -543,7 +641,15 @@ label_continue_find_empty:
     void remove(T * pNode) noexcept
     {
         size_t const idx = static_cast<size_t>(pNode - m_aSlots);
-        removeInternal(idx, pNode);
+        hash_code_t const hash = N::Hash(static_cast<T const *>(pNode));
+        size_t const h1 = H1(hash);
+        size_t const homeG = h1 & m_stMask & ~(WIDTH - 1);
+        size_t const targetG = idx & ~(WIDTH - 1);
+        if (homeG != targetG) [[unlikely]]
+        {
+            decOverflowAlongPath(h1, homeG, targetG);
+        }
+        removeSlotOnly(idx, pNode);
     }
 
     template <typename... Args>
@@ -551,8 +657,9 @@ label_continue_find_empty:
     {
         hash_code_t const hash = N::Hash(args...);
         int8_t const h2 = H2(hash);
-        uint8_t const ovfBit = OverflowMask(hash);
-        AlignedProbeSequence probe(H1(hash), m_stMask);
+        size_t const h1 = H1(hash);
+        AlignedProbeSequence probe(h1, m_stMask);
+        size_t const homeG = probe.offset();
 
         do
         {
@@ -568,7 +675,11 @@ label_continue_find_empty:
                     T * const pScan = pBase + s;
                     if (N::Match(pScan, args...)) [[likely]]
                     {
-                        removeInternal(g + s, pScan);
+                        if (probe.step() != 0) [[unlikely]]
+                        {
+                            decOverflowAlongPath(h1, homeG, g);
+                        }
+                        removeSlotOnly(g + s, pScan);
                         return true;
                     }
                     match &= match - 1;
@@ -576,7 +687,7 @@ label_continue_find_empty:
                 while (match != 0);
             }
 
-            if ((m_pOverflow[g >> WIDTH_SHIFT] & ovfBit) == 0) [[likely]]
+            if (!m_pOverflow[g >> WIDTH_SHIFT].hasOverflow(hash)) [[likely]]
             {
                 return false;
             }
@@ -593,7 +704,6 @@ label_continue_find_empty:
     {
         hash_code_t const hash = N::Hash(args...);
         int8_t const h2 = H2(hash);
-        uint8_t const ovfBit = OverflowMask(hash);
         AlignedProbeSequence probe(H1(hash), m_stMask);
 
         do
@@ -616,7 +726,7 @@ label_continue_find_empty:
                 while (match != 0);
             }
 
-            if ((m_pOverflow[g >> WIDTH_SHIFT] & ovfBit) == 0) [[likely]]
+            if (!m_pOverflow[g >> WIDTH_SHIFT].hasOverflow(hash)) [[likely]]
             {
                 return nullptr;
             }
@@ -635,7 +745,7 @@ private:
         m_stMask = 0;
         m_stGrowthLeft = 0;
         m_ai8Ctrl = const_cast<int8_t *>(s_ai8EmptyCtrl);
-        m_pOverflow = const_cast<uint8_t *>(&s_u8EmptyOverflow);
+        m_pOverflow = const_cast<OverflowMeta *>(&s_oEmptyOverflow);
         m_aSlots = nullptr;
     }
 
@@ -665,9 +775,11 @@ private:
 
     bool init(size_t stCapacity) noexcept
     {
+        static constexpr size_t OVERFLOW_ALIGN = alignof(OverflowMeta);
         static constexpr size_t SLOT_ALIGN = alignof(T);
         size_t const stGroupCount = stCapacity >> WIDTH_SHIFT;
-        size_t const stMetaBytes = stCapacity + stGroupCount;
+        size_t const stOvfOffset  = (stCapacity + (OVERFLOW_ALIGN - 1)) & ~(OVERFLOW_ALIGN - 1);
+        size_t const stMetaBytes  = stOvfOffset + stGroupCount * sizeof(OverflowMeta);
         void * pvMem = g_oAllocator.allocate(stMetaBytes + (SLOT_ALIGN - 1) + stCapacity * sizeof(T));
         if (pvMem == nullptr) [[unlikely]]
         {
@@ -678,10 +790,10 @@ private:
         m_stMask = stCapacity - 1;
         m_stGrowthLeft = CapacityToGrowth(stCapacity);
         m_ai8Ctrl = static_cast<int8_t *>(pvMem);
-        m_pOverflow = reinterpret_cast<uint8_t *>(m_ai8Ctrl + stCapacity);
+        m_pOverflow = reinterpret_cast<OverflowMeta *>(m_ai8Ctrl + stOvfOffset);
         m_aSlots = reinterpret_cast<T *>((reinterpret_cast<uintptr_t>(m_ai8Ctrl) + stMetaBytes + (SLOT_ALIGN - 1)) & ~static_cast<uintptr_t>(SLOT_ALIGN - 1));
         ::memset(m_ai8Ctrl, EMPTY, stCapacity);
-        ::memset(m_pOverflow, 0, stGroupCount);
+        ::memset(m_pOverflow, 0, stGroupCount * sizeof(OverflowMeta));
         return true;
     }
 
@@ -691,16 +803,16 @@ private:
         T * const pNode = m_aSlots + i;
         construct<T>(pNode, std::forward<Args>(args)...);
         ++m_stSize;
-        m_stGrowthLeft -= static_cast<ssize_t>(m_pOverflow[i >> WIDTH_SHIFT] == 0);
+        --m_stGrowthLeft;
         setCtrl(i, h2);
         return pNode;
     }
 
-    FLAT_ALWAYS_INLINE void removeInternal(size_t i, T * pNode)
+    FLAT_ALWAYS_INLINE void removeSlotOnly(size_t i, T * pNode) noexcept
     {
         destroy(pNode);
         --m_stSize;
-        m_stGrowthLeft += static_cast<ssize_t>(m_pOverflow[i >> WIDTH_SHIFT] == 0);
+        ++m_stGrowthLeft;
         setCtrl(i, EMPTY);
     }
 
@@ -709,7 +821,53 @@ private:
         m_ai8Ctrl[i] = h;
     }
 
-    FLAT_ALWAYS_INLINE size_t findEmptyAndMarkOverflow(AlignedProbeSequence & probe, uint8_t ovfBit) noexcept
+    FLAT_ALWAYS_INLINE void incOverflowAlongPath(size_t h1, size_t homeG, size_t targetG, uint8_t ovfBit) noexcept
+    {
+        if (((homeG + WIDTH) & m_stMask) == targetG) [[likely]]
+        {
+            m_pOverflow[homeG >> WIDTH_SHIFT].incOverflowBit(ovfBit);
+        }
+        else
+        {
+            AlignedProbeSequence probe(h1, m_stMask);
+            do
+            {
+                size_t const g = probe.offset();
+                if (g == targetG)
+                {
+                    break;
+                }
+                m_pOverflow[g >> WIDTH_SHIFT].incOverflowBit(ovfBit);
+                probe.next();
+            }
+            while (probe.step() <= m_stMask);
+        }
+    }
+
+    FLAT_ALWAYS_INLINE void decOverflowAlongPath(size_t h1, size_t homeG, size_t targetG) noexcept
+    {
+        if (((homeG + WIDTH) & m_stMask) == targetG) [[likely]]
+        {
+            m_pOverflow[homeG >> WIDTH_SHIFT].decOverflow();
+        }
+        else
+        {
+            AlignedProbeSequence probe(h1, m_stMask);
+            do
+            {
+                size_t const g = probe.offset();
+                if (g == targetG)
+                {
+                    break;
+                }
+                m_pOverflow[g >> WIDTH_SHIFT].decOverflow();
+                probe.next();
+            }
+            while (probe.step() <= m_stMask);
+        }
+    }
+
+    FLAT_ALWAYS_INLINE size_t findEmptyAndIncOverflow(AlignedProbeSequence & probe, uint8_t ovfBit) noexcept
     {
         for (;;)
         {
@@ -720,12 +878,12 @@ private:
             {
                 return g + mask_get_lsb(match);
             }
-            m_pOverflow[g >> WIDTH_SHIFT] |= ovfBit;
+            m_pOverflow[g >> WIDTH_SHIFT].incOverflowBit(ovfBit);
             probe.next();
         }
     }
 
-    FLAT_ALWAYS_INLINE size_t findEmptyOrDeletedAndMarkOverflow(AlignedProbeSequence & probe, uint8_t ovfBit) noexcept
+    FLAT_ALWAYS_INLINE size_t findEmptyOrDeletedAndIncOverflow(AlignedProbeSequence & probe, uint8_t ovfBit) noexcept
     {
         for (;;)
         {
@@ -740,7 +898,7 @@ private:
             {
                 return g + mask_get_lsb(match);
             }
-            m_pOverflow[g >> WIDTH_SHIFT] |= ovfBit;
+            m_pOverflow[g >> WIDTH_SHIFT].incOverflowBit(ovfBit);
             probe.next();
         }
     }
@@ -776,7 +934,7 @@ private:
     void rehashInPlace() noexcept
     {
         size_t const stCapacity = m_stMask + 1;
-        ::memset(m_pOverflow, 0, stCapacity >> WIDTH_SHIFT);
+        ::memset(m_pOverflow, 0, (stCapacity >> WIDTH_SHIFT) * sizeof(OverflowMeta));
 
         int8_t * const pCtrl = m_ai8Ctrl;
 #if defined(FLAT_USE_SSE)
@@ -815,9 +973,8 @@ private:
                 T * const pCurNode = m_aSlots + i;
                 hash_code_t const hash = N::Hash(static_cast<T const *>(pCurNode));
                 int8_t const h2 = H2(hash);
-                uint8_t const ovfBit = OverflowMask(hash);
                 AlignedProbeSequence probe(H1(hash), m_stMask);
-                size_t const newIdx = findEmptyOrDeletedAndMarkOverflow(probe, ovfBit);
+                size_t const newIdx = findEmptyOrDeletedAndIncOverflow(probe, OverflowMeta::Bit(hash));
 
                 if ((newIdx ^ i) < WIDTH)
                 {
@@ -870,9 +1027,8 @@ private:
 
                     hash_code_t const hash = N::Hash(static_cast<T const *>(pSrc));
                     int8_t const h2 = H2(hash);
-                    uint8_t const ovfBit = OverflowMask(hash);
                     AlignedProbeSequence probe(H1(hash), m_stMask);
-                    size_t const newIdx = findEmptyAndMarkOverflow(probe, ovfBit);
+                    size_t const newIdx = findEmptyAndIncOverflow(probe, OverflowMeta::Bit(hash));
 
                     relocate(m_aSlots + newIdx, pSrc);
                     setCtrl(newIdx, h2);
@@ -896,6 +1052,6 @@ private:
     size_t m_stMask;
     ssize_t m_stGrowthLeft;
     int8_t * m_ai8Ctrl;
-    uint8_t * m_pOverflow;
+    OverflowMeta * m_pOverflow;
     T * m_aSlots;
 };
