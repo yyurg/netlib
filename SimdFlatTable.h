@@ -53,9 +53,15 @@ class SimdFlatTable
             return static_cast<uint8_t>(0x10U << ((static_cast<size_t>(hash) >> 24) & 3U));
         }
 
-        FLAT_ALWAYS_INLINE bool hasOverflow(uint8_t bit) const noexcept
+        FLAT_ALWAYS_INLINE bool hasOverflow(hash_code_t hash) const noexcept
         {
-            return (m_u8Data & bit) != 0;
+#if defined(__GNUC__) || defined(__clang__)
+            hash_code_t h = hash;
+            __asm__("" : "+r"(h));
+            return (m_u8Data & Bit(h)) != 0;
+#else
+            return (m_u8Data & Bit(hash)) != 0;
+#endif
         }
 
         FLAT_ALWAYS_INLINE void incOverflowBit(uint8_t bit) noexcept
@@ -82,9 +88,15 @@ class SimdFlatTable
             return static_cast<uint8_t>(1U << ((static_cast<size_t>(hash) >> 24) & 7U));
         }
 
-        FLAT_ALWAYS_INLINE bool hasOverflow(uint8_t bit) const noexcept
+        FLAT_ALWAYS_INLINE bool hasOverflow(hash_code_t hash) const noexcept
         {
-            return (m_u8Mask & bit) != 0;
+#if defined(__GNUC__) || defined(__clang__)
+            hash_code_t h = hash;
+            __asm__("" : "+r"(h));
+            return (m_u8Mask & Bit(h)) != 0;
+#else
+            return (m_u8Mask & Bit(hash)) != 0;
+#endif
         }
 
         FLAT_ALWAYS_INLINE void incOverflowBit(uint8_t bit) noexcept
@@ -524,7 +536,6 @@ public:
     {
         hash_code_t const hash = N::Hash(static_cast<typename std::remove_reference<Args>::type const &>(args)...);
         int8_t const h2 = H2(hash);
-        uint8_t const ovfBit = OverflowMeta::Bit(hash);
         size_t const home = AlignedProbeSequence::HomeIndex(hash, m_stMask);
         AlignedProbeSequence probe(home, m_stMask);
         size_t i = size_t(-1);
@@ -558,7 +569,7 @@ public:
                 }
             }
 
-            if (!m_pOverflow[g >> WIDTH_SHIFT].hasOverflow(ovfBit)) [[likely]]
+            if (!m_pOverflow[g >> WIDTH_SHIFT].hasOverflow(hash)) [[likely]]
             {
                 break;
             }
@@ -567,6 +578,7 @@ public:
         }
         while (probe.step() <= m_stMask);
 
+        uint8_t const ovfBit = OverflowMeta::Bit(hash);
         if (m_stGrowthLeft <= 0) [[unlikely]]
         {
             if (rehashSlow()) [[likely]]
@@ -618,7 +630,6 @@ public:
     {
         hash_code_t const hash = N::Hash(args...);
         int8_t const h2 = H2(hash);
-        uint8_t const ovfBit = OverflowMeta::Bit(hash);
         size_t const home = AlignedProbeSequence::HomeIndex(hash, m_stMask);
         AlignedProbeSequence probe(home, m_stMask);
         do
@@ -647,7 +658,7 @@ public:
                 while (match != 0);
             }
 
-            if (!m_pOverflow[g >> WIDTH_SHIFT].hasOverflow(ovfBit)) [[likely]]
+            if (!m_pOverflow[g >> WIDTH_SHIFT].hasOverflow(hash)) [[likely]]
             {
                 return false;
             }
@@ -664,7 +675,6 @@ public:
     {
         hash_code_t const hash = N::Hash(args...);
         int8_t const h2 = H2(hash);
-        uint8_t const ovfBit = OverflowMeta::Bit(hash);
         AlignedProbeSequence probe(AlignedProbeSequence::HomeIndex(hash, m_stMask), m_stMask);
         do
         {
@@ -686,7 +696,7 @@ public:
                 while (match != 0);
             }
 
-            if (!m_pOverflow[g >> WIDTH_SHIFT].hasOverflow(ovfBit)) [[likely]]
+            if (!m_pOverflow[g >> WIDTH_SHIFT].hasOverflow(hash)) [[likely]]
             {
                 return nullptr;
             }
@@ -781,26 +791,32 @@ private:
 
     FLAT_ALWAYS_INLINE void incOverflowAlongPath(size_t home, size_t target, uint8_t ovfBit) noexcept
     {
-        AlignedProbeSequence probe(home, m_stMask);
-        do
+        m_pOverflow[home >> WIDTH_SHIFT].incOverflowBit(ovfBit);
+        if (((home + WIDTH) & m_stMask) == target) [[likely]]
         {
-            m_pOverflow[home >> WIDTH_SHIFT].incOverflowBit(ovfBit);
-            probe.next();
-            home = probe.offset();
+            return;
         }
-        while (home != target);
+
+        AlignedProbeSequence probe(home, m_stMask);
+        for (probe.next(); probe.offset() != target; probe.next())
+        {
+            m_pOverflow[probe.offset() >> WIDTH_SHIFT].incOverflowBit(ovfBit);
+        }
     }
 
     FLAT_ALWAYS_INLINE void decOverflowAlongPath(size_t home, size_t target) noexcept
     {
-        AlignedProbeSequence probe(home, m_stMask);
-        do
+        m_pOverflow[home >> WIDTH_SHIFT].decOverflow();
+        if (((home + WIDTH) & m_stMask) == target) [[likely]]
         {
-            m_pOverflow[home >> WIDTH_SHIFT].decOverflow();
-            probe.next();
-            home = probe.offset();
+            return;
         }
-        while (home != target);
+
+        AlignedProbeSequence probe(home, m_stMask);
+        for (probe.next(); probe.offset() != target; probe.next())
+        {
+            m_pOverflow[probe.offset() >> WIDTH_SHIFT].decOverflow();
+        }
     }
 
     FLAT_ALWAYS_INLINE size_t findEmptyAndIncOverflow(AlignedProbeSequence & probe, uint8_t ovfBit) noexcept
